@@ -1829,3 +1829,23 @@ if errorlevel 1 goto :fail
    - 在 `src/api/routes/images.ts` 与 `src/api/routes/media.ts` 池化模式下增加 `ModelManager` 存在性与启用状态校验（未命中返回 404），并将 `images.ts` 非重试分支的 `throw err` 改为 `break` 以落盘失败日志。
 3. **自动纠偏 `ModelManager` 与补齐 `Seedream 5.5`**：
    - 在 `src/lib/model-manager.ts` 初始化时自动把名称含 `seedream` 且 `type === "chat"` 的条目修正为 `"image"`，并自动补齐 `Seedream 5.5`；同步更新 `data/models.json` 与 `data/accounts.json`（移除测试残留 `Seedream 65`）。
+
+---
+
+## Bug #60: `/v1/*` API 鉴权缺失与长 `sk-*` Key 被误当 `sessionid` 及同步写盘性能隐患 (Missing API Auth & Sync Trace I/O)
+
+**日期**：2026-11-29
+
+### 问题描述
+1. `/v1/*` 接口未校验系统 API Key，任何长度大于 20 的客户端 Bearer Key（例如测试脚本中的 `sk-VdJ4...`）都会被当作豆包 `sessionid` 直接透传，而携带 `pooled` 或短字符即可直接消耗系统账号池。
+2. `video.ts` 在接收 SSE 数据块时通过 14 处 `fs.appendFileSync` 同步写入根目录 `debug_video_trace.log`，阻塞事件循环并导致调试文件无限膨胀。
+3. `account-manager.ts` 在 `lockAccount` 中调用 `saveAccounts()`，而序列化对象并不包含运行时的 `status` / `lastUsed`，造成每次请求白写一次 `accounts.json`。
+
+### 修复方案
+1. **统一 `/v1/*` 鉴权与 `route-executor` 调度封装**：
+   - 新增 `src/lib/auth.ts` 与 `src/lib/route-executor.ts`，支持 `API_KEYS`（环境变量或管理后台设置）严格校验，并在兼容模式下正确将 `sk-*` 归入账号池、显式或兼容直传 `sessionid` 受 `allowDirectSession` 开关控制；管理后台配置页补充对应配置项并脱敏 `GET /admin/settings` 返回值。
+2. **消除同步写盘与无效落盘**：
+   - 移除 `video.ts` 全部同步 `fs.appendFileSync`，改为仅在 `DEBUG_VIDEO_TRACE=1` 时异步写入 `logs/debug_video_trace.log`。
+   - 移除 `lockAccount()` 中的 `saveAccounts()`，为 `saveAccounts()` 增加 `setImmediate` 合并写盘并清理多余 `[DEBUG]` 日志。
+3. **抽离豆包公共模块与接入单元测试**：
+   - 新增 `src/doubao/client.ts`、`src/doubao/uploader.ts`、`src/doubao/sse.ts`，统一各控制器基础设施及 `PC_VERSION` / 指纹常量，清理 ESM 中的 `require()`，并基于 `node:test` 新增 `tests/unit/auth.test.ts` 与 `tests/unit/sse.test.ts`。

@@ -1,0 +1,208 @@
+<!--
+  文件职责：鉴权管理页面模板 (auth.html)
+  核心职责：
+    1. 展示当前全局鉴权模式（严格鉴权模式 / 兼容免密模式）及生效 API Key 数量；
+    2. 支持随机生成 API Key、遮罩/明文切换、一键复制、启用/停用、轮换重置与删除；
+    3. 管理客户端直传豆包 sessionid 开关、管理员密码修改，以及快捷调用示例复制。
+-->
+<div v-if="activePage === 'auth'" class="max-w-4xl flex flex-col gap-6">
+
+    <!-- 当前鉴权模式状态卡片 -->
+    <div class="glass-card p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-l-4"
+         :class="authInfo.authMode === 'strict' ? 'border-l-emerald-500' : 'border-l-amber-500'">
+        <div class="space-y-2">
+            <div class="flex flex-wrap items-center gap-2.5">
+                <span class="status-badge"
+                      :class="authInfo.authMode === 'strict' ? 'bg-emerald-500/15 text-emerald-500' : 'bg-amber-500/15 text-amber-500'">
+                    <span class="w-1.5 h-1.5 rounded-full"
+                          :class="authInfo.authMode === 'strict' ? 'bg-emerald-500' : 'bg-amber-500'"></span>
+                    {{ authInfo.authMode === 'strict' ? '严格鉴权模式已生效' : '当前为兼容免密模式' }}
+                </span>
+                <span class="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    已生效 API Key：<strong class="text-primary font-mono">{{ authInfo.activeKeyCount || 0 }}</strong> 个
+                </span>
+                <span v-if="authInfo.envKeyCount > 0"
+                      class="px-2 py-0.5 rounded-md bg-indigo-500/10 text-indigo-400 text-[10px] font-bold">
+                    含环境变量 API_KEYS {{ authInfo.envKeyCount }} 个（只读）
+                </span>
+            </div>
+            <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                <template v-if="authInfo.authMode === 'strict'">
+                    外部客户端（curl、Cherry Studio 等）请求 <code class="text-primary font-mono">/v1/*</code> 时必须携带有效 API Key；若需直传单个豆包账号，请传 <code class="text-primary font-mono">direct:&lt;sessionid&gt;</code>。管理后台「测试页面」留空时会自动使用下方首个已启用 Key。
+                </template>
+                <template v-else>
+                    当前尚未启用任何 API Key，外部请求仍可按旧版默认/兼容方式调用账号池。点击下方「随机生成 API Key」并启用后，将自动切换为严格鉴权；停用或删光所有 Key 后会自动恢复兼容模式。
+                </template>
+            </p>
+        </div>
+    </div>
+
+    <!-- API Key 随机生成与列表管理 -->
+    <div class="glass-card p-6 space-y-5">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+                <h3 class="font-display font-bold flex items-center gap-2">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-primary w-5 h-5"><path d="m21 2-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+                    <span>API Keys 管理</span>
+                </h3>
+                <p class="text-[11px] text-slate-500 mt-1">随机生成高强度 <code class="text-primary font-mono">sk-</code> 密钥并实时持久化，无需重启服务。</p>
+            </div>
+        </div>
+
+        <!-- 创建区 -->
+        <div class="flex flex-col sm:flex-row gap-3">
+            <input v-model="newApiKeyName"
+                   @keyup.enter="createRandomApiKey"
+                   type="text"
+                   placeholder="备注名称（可选，例如：默认调用 / Cherry Studio）"
+                   class="input-field flex-1 py-2.5 text-xs">
+            <button @click="createRandomApiKey" class="btn-indigo whitespace-nowrap text-xs px-5 py-2.5">
+                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                <span>随机生成 API Key</span>
+            </button>
+        </div>
+
+        <!-- 密钥列表 -->
+        <div class="overflow-x-auto">
+            <table class="w-full text-left text-sm">
+                <thead>
+                    <tr class="border-b border-slate-200/50 dark:border-slate-800/50">
+                        <th class="px-3 py-3 text-xs font-bold text-slate-400 uppercase tracking-wider">备注名称</th>
+                        <th class="px-3 py-3 text-xs font-bold text-slate-400 uppercase tracking-wider">API Key</th>
+                        <th class="px-3 py-3 text-xs font-bold text-slate-400 uppercase tracking-wider">创建时间</th>
+                        <th class="px-3 py-3 text-xs font-bold text-slate-400 uppercase tracking-wider">状态</th>
+                        <th class="px-3 py-3 text-xs font-bold text-slate-400 uppercase tracking-wider text-right">操作</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-200/50 dark:divide-slate-800/50">
+                    <tr v-for="item in (authInfo.items || [])" :key="item.id"
+                        class="hover:bg-slate-50 dark:hover:bg-white/5 transition-colors">
+                        <td class="px-3 py-3 font-medium text-xs">{{ item.name }}</td>
+                        <td class="px-3 py-3">
+                            <div class="flex items-center gap-1.5">
+                                <code class="font-mono text-xs px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 select-all">
+                                    {{ revealedKeyIds[item.id] ? item.key : maskApiKey(item.key) }}
+                                </code>
+                                <button @click="toggleRevealKey(item.id)"
+                                        :title="revealedKeyIds[item.id] ? '隐藏明文' : '显示明文'"
+                                        class="p-1.5 rounded-lg hover:bg-slate-200/60 dark:hover:bg-slate-700/60 text-slate-400 hover:text-primary transition-colors">
+                                    <svg v-if="!revealedKeyIds[item.id]" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                                    <svg v-else xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>
+                                </button>
+                                <button @click="copyText(item.key, 'API Key 已复制')"
+                                        title="复制完整 API Key"
+                                        class="p-1.5 rounded-lg hover:bg-slate-200/60 dark:hover:bg-slate-700/60 text-slate-400 hover:text-primary transition-colors">
+                                    <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                                </button>
+                            </div>
+                        </td>
+                        <td class="px-3 py-3 text-xs text-slate-500 whitespace-nowrap">
+                            {{ formatDateTime(item.createdAt) }}
+                        </td>
+                        <td class="px-3 py-3">
+                            <button @click="toggleApiKeyEnabled(item)"
+                                    :class="item.enabled !== false ? 'bg-primary shadow-primary/20' : 'bg-slate-300 dark:bg-slate-700'"
+                                    class="w-11 h-6 rounded-full relative transition-all duration-300 shadow-lg"
+                                    :title="item.enabled !== false ? '点击停用' : '点击启用'">
+                                <div :class="item.enabled !== false ? 'translate-x-5' : 'translate-x-1'"
+                                     class="absolute top-1 w-4 h-4 bg-white rounded-full transition-transform duration-300"></div>
+                            </button>
+                        </td>
+                        <td class="px-3 py-3 text-right">
+                            <div class="inline-flex items-center gap-1">
+                                <button @click="regenerateApiKey(item)"
+                                        title="随机轮换生成新 Key"
+                                        class="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-slate-100 dark:bg-slate-800 hover:bg-primary/15 hover:text-primary transition-colors">
+                                    重置
+                                </button>
+                                <button @click="deleteApiKey(item)"
+                                        title="删除此 Key"
+                                        class="px-2.5 py-1.5 rounded-lg text-[11px] font-medium text-danger hover:bg-danger/10 transition-colors">
+                                    删除
+                                </button>
+                            </div>
+                        </td>
+                    </tr>
+                    <tr v-if="!authInfo.items || authInfo.items.length === 0">
+                        <td colspan="5" class="px-4 py-8 text-center text-slate-400 text-xs">
+                            暂未创建任何随机 API Key（当前允许兼容免密调用）。点击上方「随机生成 API Key」即可立即创建并启用鉴权。
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- 访问策略与管理员密码 -->
+    <div class="glass-card p-6 space-y-6">
+        <h3 class="font-display font-bold flex items-center gap-2">
+            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-primary w-5 h-5"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>访问策略与后台密码</span>
+        </h3>
+
+        <div class="flex items-center justify-between p-4 bg-slate-50 dark:bg-slate-800/30 rounded-2xl">
+            <div class="pr-4">
+                <h4 class="font-bold text-sm flex items-center gap-2">
+                    <span>允许客户端直传豆包 sessionid</span>
+                    <span v-if="authInfo.envAllowDirectSession === false"
+                          class="px-2 py-0.5 rounded bg-amber-500/15 text-amber-500 text-[10px]">
+                        已被环境变量 ALLOW_DIRECT_SESSION=false 强制关闭
+                    </span>
+                </h4>
+                <p class="text-[11px] text-slate-500 mt-1">
+                    开启后允许调用方通过 <code class="text-primary font-mono">Authorization: Bearer direct:&lt;sessionid&gt;</code>（或在兼容免密模式下直接传 sessionid）绕过号池单次指定账号；关闭后仅允许使用号池 API Key。
+                </p>
+            </div>
+            <button @click="authInfo.allowDirectSession = !authInfo.allowDirectSession"
+                    :disabled="authInfo.envAllowDirectSession === false"
+                    :class="authInfo.allowDirectSession !== false ? 'bg-primary shadow-primary/20' : 'bg-slate-300 dark:bg-slate-700'"
+                    class="w-12 h-6 rounded-full relative transition-all duration-300 shadow-lg flex-shrink-0 disabled:opacity-50">
+                <div :class="authInfo.allowDirectSession !== false ? 'translate-x-6' : 'translate-x-1'"
+                     class="absolute top-1 w-4 h-4 bg-white rounded-full transition-transform duration-300"></div>
+            </button>
+        </div>
+
+        <div class="space-y-1.5">
+            <div class="flex items-center justify-between">
+                <label class="text-xs font-bold text-slate-400 uppercase tracking-wider">管理员后台密码</label>
+                <span class="text-[10px] font-bold px-2 py-0.5 rounded"
+                      :class="authInfo.hasAdminPassword ? 'bg-emerald-500/15 text-emerald-500' : 'bg-slate-200 dark:bg-slate-800 text-slate-400'">
+                    {{ authInfo.hasAdminPassword ? '已配置' : '未配置' }}
+                </span>
+            </div>
+            <input v-model="passChange" type="password" placeholder="留空则保持不变；设置后管理后台与 /v1/* 均可使用" class="input-field">
+        </div>
+
+        <div class="flex justify-end">
+            <button @click="saveAuthConfig" class="btn-indigo text-xs px-5 py-2.5">保存鉴权策略</button>
+        </div>
+    </div>
+
+    <!-- 快捷调用配置预览 -->
+    <div class="glass-card p-6 space-y-4">
+        <h3 class="font-display font-bold flex items-center gap-2">
+            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-primary w-5 h-5"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+            <span>客户端接入信息</span>
+        </h3>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+            <div class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 flex items-center justify-between gap-2">
+                <div class="min-w-0">
+                    <div class="text-[10px] font-bold text-slate-400 uppercase mb-1">API Base URL</div>
+                    <code class="font-mono text-xs truncate block">{{ apiBaseUrl }}</code>
+                </div>
+                <button @click="copyText(apiBaseUrl, 'Base URL 已复制')" class="btn-indigo text-[11px] px-3 py-1.5 flex-shrink-0">复制</button>
+            </div>
+            <div class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 flex items-center justify-between gap-2">
+                <div class="min-w-0">
+                    <div class="text-[10px] font-bold text-slate-400 uppercase mb-1">Authorization 请求头示例</div>
+                    <code class="font-mono text-xs truncate block">Bearer {{ firstEnabledApiKey ? maskApiKey(firstEnabledApiKey) : (authInfo.authMode === 'compat' ? 'pooled（兼容免密）' : '请使用已启用 API Key') }}</code>
+                </div>
+                <button v-if="firstEnabledApiKey"
+                        @click="copyText(firstEnabledApiKey, '当前生效 API Key 已复制')"
+                        class="btn-indigo text-[11px] px-3 py-1.5 flex-shrink-0">复制 Key</button>
+            </div>
+        </div>
+    </div>
+
+</div>
+

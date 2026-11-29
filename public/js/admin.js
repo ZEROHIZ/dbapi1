@@ -2,7 +2,7 @@
   文件职责：后台管理系统 SPA 核心控制器 (admin.js)
   核心职责：
     1. 预加载所有 HTML 模板片段并将其注入主 DOM 中；
-    2. 合并所有分页 (Accounts, Browser Accounts, Models, Jimeng Models, Usage, Settings) 的 Vue 3 响应式状态、计算属性及 API 请求方法；
+    2. 合并所有分页 (Accounts, Browser Accounts, Models, Jimeng Models, Usage, Auth, Settings) 的 Vue 3 响应式状态、计算属性及 API 请求方法；
     3. 控制单页面路由切换（通过 URL hash 侦听）与 0ms 零延迟无缝切换体验。
 */
 
@@ -10,7 +10,7 @@ const { createApp, ref, computed, onMounted, nextTick, watch } = Vue;
 
 // 模板加载清单
 async function preloadTemplates() {
-    const modules = ['accounts', 'browser-accounts', 'models', 'media-gallery', 'usage', 'settings', 'request-logs', 'playground'];
+    const modules = ['accounts', 'browser-accounts', 'models', 'media-gallery', 'usage', 'auth', 'settings', 'request-logs', 'playground'];
     await Promise.all(modules.map(async (mod) => {
         try {
             const html = await fetch(`templates/${mod}.html`).then(r => {
@@ -50,6 +50,7 @@ preloadTemplates().then(() => {
                 { id: 'request-logs', name: '请求日志', icon: 'file-text' },
                 { id: 'playground', name: '测试页面', icon: 'play-circle' },
                 { id: 'usage', name: '统计分析', icon: 'line-chart' },
+                { id: 'auth', name: '鉴权管理', icon: 'key' },
                 { id: 'settings', name: '系统设置', icon: 'settings' },
             ];
 
@@ -65,6 +66,7 @@ preloadTemplates().then(() => {
                     'request-logs': '查看 Flow2API 风格结构化 API 请求 Payload、响应与状态。',
                     playground: '在 Flow2API 风格模型测试广场中可视化调试生成效果。',
                     usage: '多维分析接口消耗趋势。',
+                    auth: '独立管理随机 API Key、客户端直传策略与后台登录密码。',
                     settings: '全局参数定义与行为约束。'
                 };
                 return descMap[activePage.value] || '系统管理后台';
@@ -155,6 +157,8 @@ preloadTemplates().then(() => {
                 cooldownTime: 10000,
                 defaultModel: 'doubao',
                 opendoubaoModel: 'doubao-image',
+                apiKeys: '',
+                allowDirectSession: true,
                 videoTimeout: 180000,
                 imageGenerationDelayMs: 3000,
                 browserProbeIntervalMinutes: 720,
@@ -1050,8 +1054,207 @@ preloadTemplates().then(() => {
                 finally { loading.value = false; }
             };
 
-            // --- 系统设置 (Settings) 逻辑 ---
+            // --- 系统设置 (Settings) 与鉴权管理 (Auth) 逻辑 ---
             const passChange = ref('');
+            const authInfo = ref({
+                items: [],
+                envKeyCount: 0,
+                activeKeyCount: 0,
+                allowDirectSession: true,
+                envAllowDirectSession: true,
+                hasAdminPassword: false,
+                authMode: 'compat'
+            });
+            const newApiKeyName = ref('');
+            const revealedKeyIds = ref({});
+            const firstEnabledApiKey = computed(() => (authInfo.value.items || []).find(i => i.enabled !== false)?.key || '');
+            const apiBaseUrl = computed(() => `${window.location.origin}/v1`);
+
+            const maskApiKey = (key) => {
+                if (!key) return '';
+                if (key.length <= 14) return key;
+                return `${key.slice(0, 8)}...${key.slice(-6)}`;
+            };
+
+            const toggleRevealKey = (id) => {
+                revealedKeyIds.value = {
+                    ...revealedKeyIds.value,
+                    [id]: !revealedKeyIds.value[id]
+                };
+            };
+
+            const copyText = async (text, successMsg = '已复制到剪贴板') => {
+                if (!text) return;
+                try {
+                    if (navigator.clipboard && window.isSecureContext) {
+                        await navigator.clipboard.writeText(text);
+                    } else {
+                        const textarea = document.createElement('textarea');
+                        textarea.value = text;
+                        textarea.style.position = 'fixed';
+                        textarea.style.opacity = '0';
+                        document.body.appendChild(textarea);
+                        textarea.select();
+                        document.execCommand('copy');
+                        document.body.removeChild(textarea);
+                    }
+                    showToast('复制成功', successMsg, 'success');
+                } catch (e) {
+                    showToast('复制失败', '请手动选中文本复制。', 'error');
+                }
+            };
+
+            const fetchAuthInfo = async () => {
+                try {
+                    const res = await fetch('/admin/api-keys', { headers: getHeaders() });
+                    if (res.status === 401) {
+                        logout();
+                        return;
+                    }
+                    const json = await res.json();
+                    if (json && json.data) {
+                        authInfo.value = json.data;
+                    }
+                } catch (e) {
+                    console.error('获取鉴权信息失败:', e);
+                }
+            };
+
+            const createRandomApiKey = async () => {
+                try {
+                    const res = await fetch('/admin/api-keys', {
+                        method: 'POST',
+                        headers: getHeaders(),
+                        body: JSON.stringify({ name: newApiKeyName.value })
+                    });
+                    const json = await res.json();
+                    if (!res.ok || json.code !== 0) {
+                        showToast('创建失败', json.msg || '无法生成 API Key', 'error');
+                        return;
+                    }
+                    const createdItem = json.data?.item;
+                    authInfo.value = {
+                        items: json.data.items || [],
+                        envKeyCount: json.data.envKeyCount || 0,
+                        activeKeyCount: json.data.activeKeyCount || 0,
+                        allowDirectSession: json.data.allowDirectSession !== false,
+                        envAllowDirectSession: json.data.envAllowDirectSession !== false,
+                        hasAdminPassword: Boolean(json.data.hasAdminPassword),
+                        authMode: json.data.authMode || 'compat'
+                    };
+                    if (createdItem && createdItem.id) {
+                        revealedKeyIds.value = { ...revealedKeyIds.value, [createdItem.id]: true };
+                    }
+                    newApiKeyName.value = '';
+                    showToast('生成成功', '随机 API Key 已创建并立即生效。', 'success');
+                } catch (e) {
+                    showToast('创建失败', e.message || '网络异常', 'error');
+                }
+            };
+
+            const toggleApiKeyEnabled = async (item) => {
+                try {
+                    const res = await fetch(`/admin/api-keys/${item.id}`, {
+                        method: 'POST',
+                        headers: getHeaders(),
+                        body: JSON.stringify({ enabled: item.enabled === false })
+                    });
+                    const json = await res.json();
+                    if (!res.ok || json.code !== 0) {
+                        showToast('操作失败', json.msg || '更新状态失败', 'error');
+                        return;
+                    }
+                    authInfo.value = {
+                        items: json.data.items || [],
+                        envKeyCount: json.data.envKeyCount || 0,
+                        activeKeyCount: json.data.activeKeyCount || 0,
+                        allowDirectSession: json.data.allowDirectSession !== false,
+                        envAllowDirectSession: json.data.envAllowDirectSession !== false,
+                        hasAdminPassword: Boolean(json.data.hasAdminPassword),
+                        authMode: json.data.authMode || 'compat'
+                    };
+                    showToast('状态已更新', `${item.name} 已${item.enabled === false ? '启用' : '停用'}。`, 'success');
+                } catch (e) {
+                    showToast('操作失败', e.message || '网络异常', 'error');
+                }
+            };
+
+            const regenerateApiKey = async (item) => {
+                if (!confirm(`确定重置「${item.name}」的密钥吗？旧 Key 将立即失效。`)) return;
+                try {
+                    const res = await fetch(`/admin/api-keys/${item.id}`, {
+                        method: 'POST',
+                        headers: getHeaders(),
+                        body: JSON.stringify({ regenerate: true })
+                    });
+                    const json = await res.json();
+                    if (!res.ok || json.code !== 0) {
+                        showToast('重置失败', json.msg || '无法轮换 API Key', 'error');
+                        return;
+                    }
+                    authInfo.value = {
+                        items: json.data.items || [],
+                        envKeyCount: json.data.envKeyCount || 0,
+                        activeKeyCount: json.data.activeKeyCount || 0,
+                        allowDirectSession: json.data.allowDirectSession !== false,
+                        envAllowDirectSession: json.data.envAllowDirectSession !== false,
+                        hasAdminPassword: Boolean(json.data.hasAdminPassword),
+                        authMode: json.data.authMode || 'compat'
+                    };
+                    revealedKeyIds.value = { ...revealedKeyIds.value, [item.id]: true };
+                    showToast('重置成功', '已生成新的随机 API Key。', 'success');
+                } catch (e) {
+                    showToast('重置失败', e.message || '网络异常', 'error');
+                }
+            };
+
+            const deleteApiKey = async (item) => {
+                if (!confirm(`确定永久删除「${item.name}」吗？若没有其他启用 Key，系统将回到兼容免密模式。`)) return;
+                try {
+                    const res = await fetch(`/admin/api-keys/${item.id}`, {
+                        method: 'DELETE',
+                        headers: getHeaders()
+                    });
+                    const json = await res.json();
+                    if (!res.ok || json.code !== 0) {
+                        showToast('删除失败', json.msg || '无法删除 API Key', 'error');
+                        return;
+                    }
+                    authInfo.value = json.data || authInfo.value;
+                    showToast('删除成功', `${item.name} 已移除。`, 'success');
+                } catch (e) {
+                    showToast('删除失败', e.message || '网络异常', 'error');
+                }
+            };
+
+            const saveAuthConfig = async () => {
+                try {
+                    const payload = {
+                        allowDirectSession: authInfo.value.allowDirectSession !== false
+                    };
+                    if (passChange.value && passChange.value.trim()) {
+                        payload.adminPassword = passChange.value.trim();
+                    }
+                    const res = await fetch('/admin/auth/config', {
+                        method: 'POST',
+                        headers: getHeaders(),
+                        body: JSON.stringify(payload)
+                    });
+                    const json = await res.json();
+                    if (res.ok && json.code === 0) {
+                        if (payload.adminPassword) {
+                            localStorage.setItem('admin_pass', payload.adminPassword);
+                            passChange.value = '';
+                        }
+                        if (json.data) authInfo.value = json.data;
+                        showToast('保存成功', '鉴权策略与后台密码已更新。', 'success');
+                    } else {
+                        showToast('保存失败', json.msg || '更新鉴权配置失败', 'error');
+                    }
+                } catch (e) {
+                    showToast('保存失败', e.message || '网络异常', 'error');
+                }
+            };
 
             const seedreamModelOptions = computed(() => {
                 const seen = new Set();
@@ -1068,7 +1271,10 @@ preloadTemplates().then(() => {
 
             const saveSettings = async () => {
                 const payload = { ...settings.value };
-                if (passChange.value) payload.adminPassword = passChange.value;
+                delete payload.apiKeys;
+                delete payload.apiKeyItems;
+                delete payload.allowDirectSession;
+                delete payload.adminPassword;
                 try {
                     const res = await fetch('/admin/settings', {
                         method: 'POST',
@@ -1076,10 +1282,6 @@ preloadTemplates().then(() => {
                         body: JSON.stringify(payload)
                     });
                     if (res.ok) {
-                        if (passChange.value) {
-                            localStorage.setItem('admin_pass', passChange.value);
-                            passChange.value = '';
-                        }
                         showToast('配置成功', '全局系统行为已更新。', 'success');
                         fetchData();
                     }
@@ -1170,7 +1372,8 @@ preloadTemplates().then(() => {
                         jimengRes,
                         setRes,
                         polRes,
-                        provRes
+                        provRes,
+                        authRes
                     ] = await Promise.all([
                         fetch('/admin/stats', { headers: getHeaders() }).then(r => r.json()),
                         fetch('/admin/version', { headers: getHeaders() }).then(r => r.json()).catch(() => ({ data: { version: version.value } })),
@@ -1180,7 +1383,8 @@ preloadTemplates().then(() => {
                         fetch('/admin/jimeng-models', { headers: getHeaders() }).then(r => r.json()).catch(() => ({ data: [] })),
                         fetch('/admin/settings', { headers: getHeaders() }).then(r => r.json()).catch(() => ({ data: {} })),
                         fetch('/admin/policies', { headers: getHeaders() }).then(r => r.json()).catch(() => ({ data: [] })),
-                        fetch('/admin/providers', { headers: getHeaders() }).then(r => r.json()).catch(() => ({ data: [] }))
+                        fetch('/admin/providers', { headers: getHeaders() }).then(r => r.json()).catch(() => ({ data: [] })),
+                        fetch('/admin/api-keys', { headers: getHeaders() }).then(r => r.json()).catch(() => ({ data: null }))
                     ]);
 
                     stats.value = statsRes.data || stats.value;
@@ -1192,6 +1396,7 @@ preloadTemplates().then(() => {
                     settings.value = setRes.data || settings.value;
                     policies.value = polRes.data || [];
                     providers.value = provRes.data || [];
+                    if (authRes && authRes.data) authInfo.value = authRes.data;
 
                     await generateTrendData();
                 } catch (e) {
@@ -1235,6 +1440,7 @@ preloadTemplates().then(() => {
                         activePage.value = h;
                         if (h === 'media-gallery') fetchMediaGallery();
                         if (h === 'request-logs') fetchRequestLogs(1);
+                        if (h === 'auth') fetchAuthInfo();
                     }
                 });
                 refreshIcons();
@@ -1593,7 +1799,7 @@ preloadTemplates().then(() => {
                 const startModelTest = async () => {
                     if (!selectedTestModel.value || testGenerating.value) return;
 
-                    const apiKey = playgroundConfig.value.apiKey || localStorage.getItem('admin_pass') || '';
+                    const apiKey = playgroundConfig.value.apiKey || firstEnabledApiKey.value || localStorage.getItem('admin_pass') || '';
                     const baseUrl = playgroundConfig.value.baseUrl || window.location.origin;
                     const prompt = testPrompt.value.trim();
 
@@ -1802,6 +2008,8 @@ preloadTemplates().then(() => {
                         fetchRequestLogs(1);
                     } else if (pageId === 'media-gallery') {
                         fetchMediaGallery();
+                    } else if (pageId === 'auth') {
+                        fetchAuthInfo();
                     }
                 };
 
@@ -1887,6 +2095,11 @@ preloadTemplates().then(() => {
 
                 // 统计分析 (Usage)
                 usageChartData, resourceEfficiency,
+
+                // 鉴权管理 (Auth)
+                authInfo, newApiKeyName, revealedKeyIds, firstEnabledApiKey, apiBaseUrl,
+                maskApiKey, toggleRevealKey, copyText, fetchAuthInfo,
+                createRandomApiKey, toggleApiKeyEnabled, regenerateApiKey, deleteApiKey, saveAuthConfig,
 
                 // 系统设置 (Settings)
                 settings, policies, passChange, seedreamModelOptions,

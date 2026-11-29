@@ -1,67 +1,40 @@
 /**
  * @file chat.ts
- * @description 处理豆包 AI 对话的核心逻辑控制器，负责消息预处理、附件上传、流式与非流式响应转换以及会话生命周期管理。
+ * @description 处理豆包 AI 对话的核心逻辑控制器，基于公共豆包客户端、上传器与 SSE 解析器实现消息预处理、流式/非流式响应转换与会话管理。
  */
 
 import {PassThrough} from "stream";
-import crypto from "crypto";
-import path from "path";
 import _ from "lodash";
-import mime from "mime";
-import axios, {AxiosRequestConfig, AxiosResponse} from "axios";
 
 import APIException from "@/lib/exceptions/APIException.ts";
 import EX from "@/api/consts/exceptions.ts";
 import {createParser} from "eventsource-parser";
 import logger from "@/lib/logger.ts";
 import util from "@/lib/util.ts";
-import { logRequest } from "@/lib/debug-logger.ts";
 import AccountManager from "@/lib/account-manager.ts";
 import TokenCounter from "@/lib/token-counter.ts";
-
+import {
+    AccountContext,
+    DOUBAO_ASSISTANT_ID,
+    DOUBAO_BOT_ID,
+    DOUBAO_DEFAULT_FP,
+    doubaoRequest,
+    getTokenLiveStatus,
+    normalizeAccount,
+    removeConversation,
+    tokenSplit,
+} from "@/doubao/client.ts";
+import { uploadFile } from "@/doubao/uploader.ts";
+import { isGenerationLimitText, parseNewSseEvent } from "@/doubao/sse.ts";
 
 // 豆包模型名称
 const MODEL_NAME = "doubao";
 // 默认助手 ID
-const DEFAULT_ASSISTANT_ID = "497858";
-// 版本代码
-const VERSION_CODE = "20800";
-// PC 版本号 (模拟特定版本的 PC 客户端行为)
-const PC_VERSION = "2.44.0";
+const DEFAULT_ASSISTANT_ID = DOUBAO_ASSISTANT_ID;
 
-// 账号上下文接口，保存会话所需的各种 ID 和 Token
-interface AccountContext {
-    token: string;
-    deviceId: string;
-    webId: string;
-    userId: string;
+async function request(method: string, uri: string, context: AccountContext, options: any = {}) {
+    return doubaoRequest(method, uri, context, options, "Chat Request");
 }
-
-// 最大重试次数
-const MAX_RETRY_COUNT = 3;
-// 重试延迟 (毫秒)
-const RETRY_DELAY = 5000;
-// 伪造浏览器请求头 (Fake Headers)
-const FAKE_HEADERS = {
-    Accept: "*/*",
-    "Accept-Encoding": "gzip, deflate, br, zstd",
-    "Accept-language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Cache-control": "no-cache",
-    "Last-event-id": "undefined",
-    Origin: "https://www.doubao.com",
-    Pragma: "no-cache",
-    Priority: "u=1, i",
-    Referer: "https://www.doubao.com",
-    "Sec-Ch-Ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
-    "Sec-Ch-Ua-Mobile": "?0",
-    "Sec-Ch-Ua-Platform": '"Windows"',
-    "Sec-Fetch-Dest": "empty",
-    "Sec-Fetch-Mode": "cors",
-    "Sec-Fetch-Site": "same-origin",
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-};
-// 文件上传最大限制 (100MB)
-const FILE_MAX_SIZE = 100 * 1024 * 1024;
 
 // ===== 工具调用 (Tool Calling) 逻辑支持 =====
 
@@ -154,36 +127,6 @@ function escapeRegex(str: string): string {
 }
 
 /**
- * 获取 Access Token (用于 API 请求鉴权)
- *
- * 豆包的 Access Token 获取逻辑，目前直接返回 refreshToken
- *
- * @param refreshToken 刷新令牌
- */
-async function acquireToken(refreshToken: string): Promise<string> {
-    return refreshToken;
-}
-
-/**
- * 生成随机 msToken
- */
-function generateFakeMsToken() {
-    const bytes = crypto.randomBytes(96);
-    return bytes
-        .toString("base64")
-        .replace(/\+/g, "-")
-        .replace(/\//g, "_")
-        .replace(/=/g, "");
-}
-
-/**
- * 生成随机 a_bogus 参数
- */
-function generateFakeABogus() {
-    return `mf-${util.generateRandomString({length: 34,})}-${util.generateRandomString({length: 6,})}`;
-}
-
-/**
  * 清理文本中的 Base64 图片数据，避免日志过长
  */
 function cleanBase64(text: string): string {
@@ -200,141 +143,6 @@ function cleanBase64(text: string): string {
         t = t.slice(0, start) + "[BASE64_IMAGE]" + t.slice(nextQuote);
     }
     return t;
-}
-
-/**
- * 生成 Cookie 字符串
- */
-function generateCookie(refreshToken: string) {
-    return [
-        `sessionid=${refreshToken}`,
-        `sessionid_ss=${refreshToken}`,
-    ].join("; ");
-}
-
-/**
- * 豆包 API 请求封装
- *
- * @param method 请求方法
- * @param uri 请求路径
- * @param context 账号上下文
- * @param options 其他选项
- */
-async function request(method: string, uri: string, context: AccountContext, options: AxiosRequestConfig = {}) {
-    const token = await acquireToken(context.token);
-    const requestConfig: AxiosRequestConfig = {
-        method,
-        url: `https://www.doubao.com${uri}`,
-        params: {
-            aid: DEFAULT_ASSISTANT_ID,
-            device_id: context.deviceId,
-            device_platform: "web",
-            language: "zh",
-            pc_version: PC_VERSION,
-            pkg_type: "release_version",
-            real_aid: DEFAULT_ASSISTANT_ID,
-            region: "CN",
-            samantha_web: 1,
-            sys_region: "CN",
-            tea_uuid: context.webId,
-            "use-olympus-account": 1,
-            version_code: VERSION_CODE,
-            web_id: context.webId,
-            web_tab_id: util.uuid(),
-            ...(options.params || {})
-        },
-        headers: {
-            ...FAKE_HEADERS,
-            Cookie: generateCookie(token),
-            "X-Flow-Trace": `04-${util.uuid()}-${util.uuid().substring(0, 16)}-01`,
-            ...(options.headers || {}),
-        },
-        timeout: 15000,
-        validateStatus: () => true,
-        ..._.omit(options, "params", "headers"),
-    };
-
-    logRequest(requestConfig.method || method, requestConfig.url || uri, requestConfig.params, requestConfig.headers, requestConfig.data);
-
-    const response = await axios.request(requestConfig);
-    // 如果是流响应，则直接返回响应对象
-    if (options.responseType == "stream")
-        return response;
-    return checkResult(response);
-}
-
-/**
- * 检查响应结果，提取数据或抛出异常
- */
-function checkResult(result: AxiosResponse) {
-    if (!result.data) return null;
-    const { code, msg, data } = result.data;
-    if (!_.isFinite(code)) return result.data;
-    if (code === 0) return data;
-    throw new APIException(EX.API_REQUEST_FAILED, `[豆包请求失败]: ${msg || "未知错误"}`);
-}
-
-/**
- * 删除会话逻辑
- *
- * 该函数负责清理已生成的会话，以保持账户环境整洁。
- *
- * @param convId 会话 ID
- * @param context 账号上下文
- */
-async function removeConversation(
-    convId: string,
-    context: AccountContext
-) {
-    if (!convId || convId === "0") {
-        logger.warn("跳过删除会话，因为 convId 为空或无效");
-        return;
-    }
-    try {
-        const params = {
-            msToken: generateFakeMsToken(),
-            a_bogus: generateFakeABogus()
-        };
-
-        // 提取引用文件 URL
-        const headers = {
-            Referer: `https://www.doubao.com/chat/${convId}`,
-            "Agw-js-conv": "str",
-            "Sec-Ch-Ua": "\"Not;A=Brand\";v=\"99\", \"Google Chrome\";v=\"139\", \"Chromium\";v=\"139\""
-        };
-        await request("POST", "/samantha/thread/delete", context, {
-            data: {
-                conversation_id: convId
-            },
-            params,
-            headers
-        });
-        logger.success(`会话已删除: ${convId}`);
-    } catch (err) {
-        logger.error(`删除会话失败: ${convId}`, err);
-    }
-}
-
-
-
-/**
- * 获取会话信息 (探测请求)
- */
-function normalizeAccount(account: string | any): AccountContext {
-    if (typeof account === "string") {
-        return {
-            token: account,
-            deviceId: `7${util.generateRandomString({length: 18, charset: "numeric"})}`,
-            webId: `7${util.generateRandomString({length: 18, charset: "numeric"})}`,
-            userId: util.uuid(false)
-        };
-    }
-    return {
-        token: account.token,
-        deviceId: account.deviceId || `7${util.generateRandomString({length: 18, charset: "numeric"})}`,
-        webId: account.webId || `7${util.generateRandomString({length: 18, charset: "numeric"})}`,
-        userId: account.userId || util.uuid(false)
-    };
 }
 
 /**
@@ -389,7 +197,7 @@ async function createCompletion(
                 client_meta: {
                     local_conversation_id: `local_16${util.generateRandomString({length: 14, charset: "numeric"})}`,
                     conversation_id: "0",
-                    bot_id: "7338286299411103781",
+                    bot_id: DOUBAO_BOT_ID,
                     last_section_id: "",
                     last_message_index: null
                 },
@@ -459,7 +267,7 @@ async function createCompletion(
                 },
                 ext: {
                     use_deep_think: "3",
-                    fp: "verify_mo74hegl_65XSbmNq_VzEk_4xVN_82vA_eSxvgTxd2Jbb",
+                    fp: DOUBAO_DEFAULT_FP,
                     collection_id: "",
                     conversation_init_option: "{\"need_ack_conversation\":true}",
                     commerce_credit_config_enable: "0",
@@ -666,7 +474,7 @@ async function createCompletionStream(
                 client_meta: {
                     local_conversation_id: `local_16${util.generateRandomString({length: 14, charset: "numeric"})}`,
                     conversation_id: "0",
-                    bot_id: "7338286299411103781",
+                    bot_id: DOUBAO_BOT_ID,
                     last_section_id: "",
                     last_message_index: null
                 },
@@ -736,7 +544,7 @@ async function createCompletionStream(
                 },
                 ext: {
                     use_deep_think: "3",
-                    fp: "verify_mo74hegl_65XSbmNq_VzEk_4xVN_82vA_eSxvgTxd2Jbb",
+                    fp: DOUBAO_DEFAULT_FP,
                     collection_id: "",
                     conversation_init_option: "{\"need_ack_conversation\":true}",
                     commerce_credit_config_enable: "0",
@@ -1244,517 +1052,6 @@ function messagesPrepare(messages: any[], refs: any[], isRefConv = false, tools?
 }
 
 /**
- * 验证文件 URL 是否有效 (HEAD 请求)
- *
- * @param fileUrl 文件 URL
- */
-async function checkFileUrl(fileUrl: string) {
-    if (util.isBASE64Data(fileUrl)) return;
-
-    const safeUrl = (url: string) => {
-        if (util.isBASE64Data(url) || (util.isBASE64(url) && url.length > 300)) {
-            return "[base64 data omitted]";
-        }
-        return url.length > 200 ? url.slice(0, 200) + "..." : url;
-    };
-
-    const result = await axios.head(fileUrl, {
-        timeout: 15000,
-        validateStatus: () => true,
-    });
-    if (result.status >= 400)
-        throw new APIException(
-            EX.API_FILE_URL_INVALID,
-            `File ${safeUrl(fileUrl)} is not valid: [${result.status}] ${result.statusText}`
-        );
-    // 获取文件大小并验证是否超过限制
-    if (result.headers && result.headers["content-length"]) {
-        const fileSize = parseInt(result.headers["content-length"], 10);
-        if (fileSize > FILE_MAX_SIZE)
-            throw new APIException(
-                EX.API_FILE_EXECEEDS_SIZE,
-                `File ${safeUrl(fileUrl)} is not valid`
-            );
-    }
-}
-
-
-const IMAGEX_REGION = "cn-north-1";
-const IMAGEX_SERVICE = "imagex";
-
-function rfc3986Encode(str: string) {
-    return encodeURIComponent(str).replace(/[!*'()]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
-}
-
-function sha256Hex(data: any) {
-    return crypto.createHash("sha256").update(data).digest("hex");
-}
-
-function hmac(key: any, data: string) {
-    return crypto.createHmac("sha256", key).update(data, "utf8").digest();
-}
-
-function amzDates(date = new Date()) {
-    const pad = (n: number) => (n < 10 ? "0" + n : String(n));
-    const yyyy = date.getUTCFullYear();
-    const mm = pad(date.getUTCMonth() + 1);
-    const dd = pad(date.getUTCDate());
-    const HH = pad(date.getUTCHours());
-    const MM = pad(date.getUTCMinutes());
-    const SS = pad(date.getUTCSeconds());
-    const dateStamp = `${yyyy}${mm}${dd}`;
-    const amzDate = `${dateStamp}T${HH}${MM}${SS}Z`;
-    return {amzDate, dateStamp};
-}
-
-function canonicalQuery(params: Record<string, string>) {
-    const keys = Object.keys(params).sort();
-    return keys
-        .map((k) => `${rfc3986Encode(k)}=${rfc3986Encode(params[k] ?? "")}`)
-        .join("&");
-}
-
-function buildAuthorization(
-    method: "GET" | "POST",
-    host: string,
-    path: string,
-    params: Record<string, string>,
-    sessionToken: string,
-    accessKey: string,
-    secretKey: string,
-    region = IMAGEX_REGION,
-    service = IMAGEX_SERVICE,
-    opts?: { payloadHash?: string; signContentSha256?: boolean }
-) {
-    const {amzDate, dateStamp} = amzDates();
-    const canonicalQS = canonicalQuery(params);
-
-    const headersMap: Record<string, string> = {
-        host,
-        "x-amz-date": amzDate,
-    };
-    if (sessionToken) headersMap["x-amz-security-token"] = sessionToken;
-    const payloadHash = opts?.payloadHash ?? sha256Hex("");
-    if (opts?.signContentSha256) headersMap["x-amz-content-sha256"] = payloadHash;
-
-    const headerNames = Object.keys(headersMap).sort();
-    const canonicalHeaders = headerNames.map((k) => `${k}:${headersMap[k]}\n`).join("");
-    const signedHeaders = headerNames.join(";");
-
-    const canonicalRequest = [
-        method,
-        path,
-        canonicalQS,
-        canonicalHeaders,
-        signedHeaders,
-        payloadHash,
-    ].join("\n");
-
-    const algorithm = "AWS4-HMAC-SHA256";
-    const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;
-    const stringToSign = [
-        algorithm,
-        amzDate,
-        credentialScope,
-        sha256Hex(canonicalRequest),
-    ].join("\n");
-
-    const kDate = hmac("AWS4" + secretKey, dateStamp);
-    const kRegion = hmac(kDate, region);
-    const kService = hmac(kRegion, service);
-    const kSigning = hmac(kService, "aws4_request");
-    const signature = crypto
-        .createHmac("sha256", kSigning as any)
-        .update(stringToSign, "utf8")
-        .digest("hex");
-    const credential = `${accessKey}/${credentialScope}`;
-    const authorization = `${algorithm} Credential=${credential}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
-
-    return {authorization, amzDate, payloadHash};
-}
-
-async function acquireUploadAuth(context: AccountContext, resourceType: number) {
-    const data: any = await request("post", "/alice/resource/prepare_upload", context, {
-        data: {tenant_id: "5", scene_id: "5", resource_type: resourceType},
-        headers: {"agw-js-conv": "str"},
-    });
-    logger.info(`[上传授权] serviceId=${data?.service_id}, upload_host=${data?.upload_host}`);
-    if (!data || !data.upload_auth_token)
-        throw new APIException(EX.API_REQUEST_FAILED, "[上传预处理失败]: 无法获取上传凭证");
-    return {
-        serviceId: data.service_id as string,
-        uploadHost: data.upload_host as string,
-        accessKey: data.upload_auth_token.access_key as string,
-        secretKey: data.upload_auth_token.secret_key as string,
-        sessionToken: data.upload_auth_token.session_token as string,
-    };
-}
-
-async function applyImageUpload(
-    serviceId: string,
-    uploadHost: string,
-    accessKey: string,
-    secretKey: string,
-    sessionToken: string,
-    fileSize: number,
-    fileExtension: string
-) {
-    const params = {
-        Action: "ApplyImageUpload",
-        Version: "2018-08-01",
-        ServiceId: serviceId,
-        NeedFallback: "true",
-        UploadNum: "1",
-        FileSize: String(fileSize),
-        FileExtension: fileExtension.startsWith(".") ? fileExtension : `.${fileExtension}`,
-    } as Record<string, string>;
-    const {authorization, amzDate} = buildAuthorization(
-        "GET",
-        uploadHost,
-        "/",
-        params,
-        sessionToken,
-        accessKey,
-        secretKey
-    );
-    const url = `https://${uploadHost}/?${canonicalQuery(params)}`;
-    logger.info(`[ImageX 申请上传] host=${uploadHost}, serviceId=${serviceId}`);
-    const res = await axios.get(url, {
-        headers: {
-            "x-amz-date": amzDate,
-            "x-amz-security-token": sessionToken,
-            "X-Security-Token": sessionToken,
-            authorization,
-        },
-        timeout: 30000,
-    });
-    const body = res.data || {};
-    const hasResult = !!body.Result;
-    const hasUA = !!(body.Result && body.Result.UploadAddress);
-    logger.info(`[ImageX 申请] 状态=${res.status}, 是否有结果=${hasResult}, 是否有地址=${hasUA}`);
-    if (!hasResult || !hasUA) {
-        logger.warn(`[ImageX.Apply] response body: ${JSON.stringify(body).slice(0, 1000)}`);
-        throw new APIException(EX.API_REQUEST_FAILED, "ImageX 申请上传失败");
-    }
-    const uploadAddress = body.Result.UploadAddress;
-    const storeInfo = Array.isArray(uploadAddress.StoreInfos) ? uploadAddress.StoreInfos[0] : null;
-    const tosHost = Array.isArray(uploadAddress.UploadHosts) && uploadAddress.UploadHosts[0];
-    const sessionKey = (uploadAddress && uploadAddress.SessionKey)
-        || (body.Result && body.Result.SessionKey)
-        || (body.Result && body.Result.InnerUploadAddress && Array.isArray(body.Result.InnerUploadAddress.UploadNodes) && body.Result.InnerUploadAddress.UploadNodes[0] && body.Result.InnerUploadAddress.UploadNodes[0].SessionKey)
-        || "";
-    if (!storeInfo || !storeInfo.StoreUri || !storeInfo.Auth || !tosHost) {
-        logger.warn(`[ImageX.Apply] invalid fields: storeInfo=${!!storeInfo}, storeUri=${!!(storeInfo && storeInfo.StoreUri)}, auth=${!!(storeInfo && storeInfo.Auth)}, tosHost=${!!tosHost}, sessionKey_present=${!!sessionKey}`);
-        logger.warn(`[ImageX.Apply] response body: ${JSON.stringify(body).slice(0, 2000)}`);
-        throw new APIException(EX.API_REQUEST_FAILED, "ImageX 申请响应缺少必要字段");
-    }
-    logger.info(`[ImageX 申请] 解析成功: storeUri=${storeInfo.StoreUri}, tosHost=${tosHost}`);
-    return {
-        storeUri: storeInfo.StoreUri as string,
-        auth: storeInfo.Auth as string,
-        tosHost: tosHost as string,
-        sessionKey
-    };
-}
-
-async function uploadToTos(tosHost: string, storeUri: string, auth: string, fileData: Buffer, mimeType: string) {
-    const crc = (util.crc32(fileData) >>> 0).toString(16).padStart(8, '0');
-    const url = `https://${tosHost}/upload/v1/${storeUri}`;
-    try {
-        const res = await axios.post(url, fileData, {
-            headers: {
-                Authorization: auth,
-                "Content-CRC32": crc,
-                "Content-Type": mimeType || "application/octet-stream",
-            },
-            timeout: 60000,
-            maxContentLength: FILE_MAX_SIZE,
-        });
-
-        const body = res.data || {};
-        const code = body?.code;
-        logger.info(`[TOS 上传] 状态: status=${res.status}, code=${code}, 响应: ${JSON.stringify(body).slice(0, 200)}`);
-
-        if (res.status >= 300 || (code !== 2000 && String(code) !== "2000")) {
-            logger.warn(`[TOS 上传] 异常: status=${res.status}, code=${code}`);
-            throw new APIException(EX.API_REQUEST_FAILED, `TOS 上传失败: 状态=${res.status}, 错误码=${code}`);
-        }
-    } catch (err: any) {
-        const status = err?.response?.status;
-        const data = err?.response?.data;
-        logger.warn(`[TOS 上传] 错误状态=${status}, 响应内容=${typeof data === 'string' ? data.slice(0, 500) : JSON.stringify(data || {}).slice(0, 500)}`);
-        throw err;
-    }
-}
-
-
-function sniffImageSize(buf: Buffer, mimeType?: string): { width: number; height: number } | null {
-    try {
-        if (!buf || buf.length < 16) return null;
-        if ((mimeType && /png/i.test(mimeType)) || (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47)) {
-            if (buf.length >= 24) {
-                const width = buf.readUInt32BE(16);
-                const height = buf.readUInt32BE(20);
-                if (width > 0 && height > 0) return {width, height};
-            }
-        }
-        if ((mimeType && /jpe?g/i.test(mimeType)) || (buf[0] === 0xff && buf[1] === 0xd8)) {
-            let i = 2;
-            while (i + 9 < buf.length) {
-                if (buf[i] !== 0xff) {
-                    i++;
-                    continue;
-                }
-                const marker = buf[i + 1];
-                const len = buf.readUInt16BE(i + 2);
-                if ([0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF].includes(marker)) {
-                    if (i + 9 <= buf.length) {
-                        const height = buf.readUInt16BE(i + 5);
-                        const width = buf.readUInt16BE(i + 7);
-                        if (width > 0 && height > 0) return {width, height};
-                    }
-                    break;
-                }
-                i += 2 + len;
-            }
-        }
-        if ((mimeType && /webp/i.test(mimeType)) || (buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 && buf.slice(8, 12).toString("ascii") === "WEBP")) {
-            let p = 12;
-            while (p + 8 <= buf.length) {
-                const chunk = buf.slice(p, p + 4).toString("ascii");
-                const size = buf.readUInt32LE(p + 4);
-                if (chunk === "VP8X" && p + 18 <= buf.length) {
-                    const wMinus1 = (buf[p + 12] | (buf[p + 13] << 8) | (buf[p + 14] << 16)) >>> 0;
-                    const hMinus1 = (buf[p + 15] | (buf[p + 16] << 8) | (buf[p + 17] << 16)) >>> 0;
-                    const width = wMinus1 + 1;
-                    const height = hMinus1 + 1;
-                    if (width > 0 && height > 0) return {width, height};
-                }
-                p += 8 + size + (size % 2);
-            }
-        }
-    } catch {
-    }
-    return null;
-}
-
-async function commitImageUpload(
-    serviceId: string,
-    uploadHost: string,
-    accessKey: string,
-    secretKey: string,
-    sessionToken: string,
-    storeUri: string,
-    auth: string,
-    tosHost: string
-) {
-    const params = {
-        Action: "CommitImageUpload",
-        Version: "2018-08-01",
-        ServiceId: serviceId,
-    } as Record<string, string>;
-
-    const sessionKeyObj = {
-        accountType: "ImageX",
-        appId: "",
-        bizType: "",
-        fileType: "image",
-        legal: "",
-        storeInfos: JSON.stringify([{
-            StoreUri: storeUri,
-            Auth: auth,
-            UploadID: "",
-            UploadHeader: null,
-            StorageHeader: null
-        }]),
-        uploadHost: tosHost,
-        uri: storeUri,
-        userId: ""
-    };
-    const sessionKey = Buffer.from(JSON.stringify(sessionKeyObj)).toString("base64");
-
-    const bodyObj = {SessionKey: sessionKey};
-    const bodyStr = JSON.stringify(bodyObj);
-    const payloadHash = sha256Hex(bodyStr);
-
-    const {authorization, amzDate} = buildAuthorization(
-        "POST",
-        uploadHost,
-        "/",
-        params,
-        sessionToken,
-        accessKey,
-        secretKey,
-        IMAGEX_REGION,
-        IMAGEX_SERVICE,
-        {payloadHash, signContentSha256: true}
-    );
-    const url = `https://${uploadHost}/?${canonicalQuery(params)}`;
-    const headers = {
-        "x-amz-date": amzDate,
-        "x-amz-security-token": sessionToken,
-        "x-amz-content-sha256": payloadHash,
-        "content-type": "application/json",
-        authorization,
-    } as Record<string, string>;
-
-    const res = await axios.post(url, bodyStr, {headers, timeout: 30000});
-    const body = res.data || {};
-    const uriStatus = body?.Result?.Results?.[0]?.UriStatus;
-
-    logger.info(`[ImageX 提交] 状态: status=${res.status}, uriStatus=${uriStatus}`);
-    logger.info(`[ImageX 提交] 响应内容: ${JSON.stringify(body).slice(0, 500)}`);
-
-    if (res.status >= 300 || (uriStatus !== 2000 && String(uriStatus) !== "2000")) {
-        throw new APIException(EX.API_REQUEST_FAILED, `ImageX 提交上传失败: 状态=${res.status}, 响应状态=${uriStatus}`);
-    }
-    return body;
-}
-
-
-/**
- * 上传文件到豆包服务器 (ImageX 平台)
- *
- * @param fileUrl 文件 URL 或 Base64 数据
- * @param context 账户上下文，包含 deviceId/webId 等鉴权信息
- * @param isVideoImage 是否是视频生成中的图片引用
- */
-async function uploadFile(
-    fileUrl: string,
-    context: AccountContext | string,
-    isVideoImage: boolean = false
-) {
-    // 归一化账户上下文，支持传入 refreshToken 字符串或 AccountContext 对象
-    const ctx: AccountContext = typeof context === 'string' ? normalizeAccount(context) : context;
-    await checkFileUrl(fileUrl);
-
-    let filename: string, fileData: Buffer, mimeType: string | undefined, extFromMime: string | undefined;
-    if (util.isBASE64Data(fileUrl)) {
-        mimeType = util.extractBASE64DataFormat(fileUrl);
-        extFromMime = mime.getExtension(mimeType || "") || undefined;
-        filename = `${util.uuid()}.${extFromMime || "bin"}`;
-        fileData = Buffer.from(util.removeBASE64DataHeader(fileUrl), "base64");
-    }
-    else {
-        // 从文件名或 URL 参数中提取扩展名
-        const ALLOWED_IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'tiff', 'svg'];
-        
-        // 支持的图片扩展名列表
-        try {
-            const urlObj = new URL(fileUrl);
-            filename = path.basename(urlObj.pathname);
-            // 处理 URL 后的参数信息 (如 format 格式推断)
-            const formatParam = urlObj.searchParams.get('format');
-            if (formatParam) {
-                const formatExt = formatParam.replace(/^\./, '').toLowerCase();
-                if (ALLOWED_IMAGE_EXTENSIONS.includes(formatExt)) {
-                    extFromMime = formatExt;
-                    logger.info(`[文件上传] 从 URL 参数推断文件格式: ${formatExt}`);
-                }
-            }
-        } catch {
-            filename = path.basename(fileUrl.split('?')[0]);
-        }
-
-        // 模拟浏览器行为，设置 headers 以绕过部分 CDN 的防盗链或 403 限制
-        const resp = await axios.get(fileUrl, {
-            responseType: "arraybuffer",
-            maxContentLength: FILE_MAX_SIZE,
-            timeout: 60000,
-            headers: {
-                "User-Agent": FAKE_HEADERS["User-Agent"],
-                "Accept": "image/webp,image/apng,image/*,*/*;q=0.8",
-                "Referer": "https://www.doubao.com",
-            },
-        });
-        fileData = resp.data as Buffer;
-        
-        // 优先从 HTTP 响应头中获取正确的 MIME 类型和扩展名
-        const respContentType = resp.headers?.["content-type"];
-        if (respContentType && /^image\//.test(respContentType)) {
-            mimeType = respContentType.split(';')[0].trim();
-            const inferredExt = mime.getExtension(mimeType);
-            if (inferredExt && ALLOWED_IMAGE_EXTENSIONS.includes(inferredExt)) {
-                extFromMime = extFromMime || inferredExt;
-                logger.info(`[文件上传] 从 Content-Type 推断 MIME: mime=${mimeType}, ext=${extFromMime}`);
-            }
-        }
-    }
-
-    mimeType = mimeType || mime.getType(filename) || "application/octet-stream";
-    const isImage = /^image\//.test(mimeType);
-    const ext = (extFromMime || path.extname(filename).replace(/^\./, "") || (mime.getExtension(mimeType) || "bin")).toLowerCase();
-
-    try {
-        const auth = await acquireUploadAuth(ctx, isImage ? 2 : 1);
-        logger.info(`成功获取 ${isImage ? "图片" : "文件"} 上传凭证 (STS)`);
-
-        const apply = await applyImageUpload(
-            auth.serviceId,
-            auth.uploadHost,
-            auth.accessKey,
-            auth.secretKey,
-            auth.sessionToken,
-            fileData.length,
-            `.${ext}`
-        );
-
-        await uploadToTos(apply.tosHost, apply.storeUri, apply.auth, fileData, mimeType);
-        logger.info(`文件已上传到 TOS: ${apply.storeUri}`);
-
-        if (isImage) {
-            try {
-                const commitRes = await commitImageUpload(
-                    auth.serviceId,
-                    auth.uploadHost,
-                    auth.accessKey,
-                    auth.secretKey,
-                    auth.sessionToken,
-                    apply.storeUri,
-                    apply.auth,
-                    apply.tosHost
-                );
-                const uriStatus = commitRes?.Result?.Results?.[0]?.UriStatus;
-                logger.info(`[ImageX 提交] 成功: ${apply.storeUri}, 状态=${uriStatus}`);
-            } catch (err: any) {
-                const msg = err?.message || String(err || "");
-                logger.warn(`[ImageX.Commit] 图片上传提交确认失败: ${msg}`);
-            }
-        }
-
-        const size = isImage ? sniffImageSize(fileData, mimeType) : null;
-
-        const ref: any = {
-            file_url: {url: apply.storeUri},
-            name: filename,
-            ext,
-            kind: isImage ? "image" : "file",
-            ...(isImage ? {width: (size?.width || 1), height: (size?.height || 1)} : {}),
-        };
-        return ref;
-    } catch (e: any) {
-        const msg = (e && e.message) ? e.message : String(e || "");
-        try {
-            // @ts-ignore
-            const safeMsg = typeof maskBase64InString === 'function' ? maskBase64InString(msg) : msg;
-            logger.warn(`上传过程中发生错误，请检查权限或参数: ${safeMsg}`);
-        } catch {
-            logger.warn("文件上传失败，已忽略该文件");
-        }
-        // 如果上传失败，图片返回 null (由调用方过滤)，普通文件返回占位地址以免中断对话流程
-        if (isImage) return null as any;
-        const fallback: any = {
-            file_url: {url: "upload-failed://placeholder"},
-            name: filename,
-            ext,
-            kind: "file",
-        };
-        return fallback;
-    }
-}
-
-
-/**
  * 接收非流式响应，并在其中检测并提取图片信息
  *
  * @param stream 响应数据流
@@ -1806,49 +1103,16 @@ async function receiveStream(stream: any, modelId?: string): Promise<any> {
                 if (event.type !== "event" || isEnd) return;
 
                 // --- 适配 doubao-pro 新版 SSE 格式 ---
-                if (event.event === "CHUNK_DELTA") {
-                    const rawResult = _.attempt(() => JSON.parse(event.data));
-                    if (!_.isError(rawResult) && typeof rawResult.text === "string") {
-                        data.choices[0].message.content += rawResult.text;
-                    }
-                    return;
-                }
-                if (event.event === "STREAM_MSG_NOTIFY" || event.event === "FULL_MSG_NOTIFY") {
-                    const rawResult = _.attempt(() => JSON.parse(event.data));
-                    if (!_.isError(rawResult)) {
-                        const cid = rawResult?.meta?.conversation_id || rawResult?.message?.conversation_id;
-                        if (cid && !data.id) {
-                            data.id = cid;
-                        }
-                    }
-                    return;
-                }
-                if (event.event === "STREAM_CHUNK") {
-                    const rawResult = _.attempt(() => JSON.parse(event.data));
-                    if (!_.isError(rawResult) && Array.isArray(rawResult.patch_op)) {
-                        let text = "";
-                        let reasoningText = "";
-                        for (const op of rawResult.patch_op) {
-                            const val = op.patch_value;
-                            if (!val) continue;
-                            if (Array.isArray(val.content_block)) {
-                                for (const block of val.content_block) {
-                                    if (block.content && block.content.text_block && typeof block.content.text_block.text === "string") {
-                                        if (block.parent_id) {
-                                            reasoningText += block.content.text_block.text;
-                                        } else {
-                                            text += block.content.text_block.text;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if (text) {
-                            data.choices[0].message.content += text;
-                        }
-                        if (reasoningText) {
+                const eventName = (event as any).event as string | undefined;
+                if (eventName === "CHUNK_DELTA" || eventName === "STREAM_MSG_NOTIFY" || eventName === "FULL_MSG_NOTIFY" || eventName === "STREAM_CHUNK") {
+                    const rawParsed = _.attempt(() => JSON.parse(event.data));
+                    const delta = !_.isError(rawParsed) ? parseNewSseEvent(eventName, rawParsed) : null;
+                    if (delta) {
+                        if (delta.convId && !data.id) data.id = delta.convId;
+                        if (delta.text) data.choices[0].message.content += delta.text;
+                        if (delta.reasoningText) {
                             const messageRef: any = data.choices[0].message;
-                            messageRef.reasoning_content = (messageRef.reasoning_content || "") + reasoningText;
+                            messageRef.reasoning_content = (messageRef.reasoning_content || "") + delta.reasoningText;
                         }
                     }
                     return;
@@ -2136,83 +1400,44 @@ function createTransStream(
             logger.info(`[SSE Debug] Type: ${event.type}, Event: ${event.event}, Data length: ${event.data.length}`);
 
             // --- 适配 doubao-pro 新版 SSE 格式 ---
-            if (event.event === "CHUNK_DELTA") {
-                const rawResult = _.attempt(() => JSON.parse(event.data));
-                if (!_.isError(rawResult) && typeof rawResult.text === "string") {
-                    const text = rawResult.text;
-                    logger.info(`[SSE Debug] Extracted text: ${text}`);
+            const eventName = (event as any).event as string | undefined;
+            if (eventName === "CHUNK_DELTA" || eventName === "STREAM_CHUNK" || eventName === "FULL_MSG_NOTIFY" || eventName === "STREAM_MSG_NOTIFY") {
+                const rawParsed = _.attempt(() => JSON.parse(event.data));
+                const parsedDelta = !_.isError(rawParsed) ? parseNewSseEvent(eventName, rawParsed) : null;
+                if (!parsedDelta) {
+                    if (eventName === "CHUNK_DELTA") {
+                        logger.error(`[SSE Debug] Failed to parse CHUNK_DELTA: ${event.data}`);
+                    }
+                    return;
+                }
+                if (parsedDelta.convId && !convId) {
+                    convId = parsedDelta.convId;
+                }
+                if (parsedDelta.text || parsedDelta.reasoningText) {
+                    const text = parsedDelta.text || "";
+                    const reasoningText = parsedDelta.reasoningText || "";
+                    if (eventName === "CHUNK_DELTA" && text) {
+                        logger.info(`[SSE Debug] Extracted text: ${text}`);
+                    }
                     completionText += text;
                     if (isBuffering) {
                         toolBuffer += text;
                     } else {
+                        const delta: any = { role: "assistant" };
+                        if (text) delta.content = text;
+                        if (reasoningText) delta.reasoning_content = reasoningText;
+                        if (!text && reasoningText) {
+                            delta.content = null;
+                        }
                         transStream.write(`data: ${JSON.stringify({
                             id: convId,
                             model: finalModelName,
                             object: "chat.completion.chunk",
-                            choices: [{ index: 0, delta: {role: "assistant", content: text}, finish_reason: null }],
+                            choices: [{ index: 0, delta, finish_reason: null }],
                             created,
                         })}\n\n`);
                     }
-                } else {
-                    logger.error(`[SSE Debug] Failed to parse CHUNK_DELTA: ${event.data}`);
                 }
-                return;
-            }
-            if (event.event === "STREAM_CHUNK") {
-                const rawResult = _.attempt(() => JSON.parse(event.data));
-                if (!_.isError(rawResult) && Array.isArray(rawResult.patch_op)) {
-                    let text = "";
-                    let reasoningText = "";
-                    for (const op of rawResult.patch_op) {
-                        const val = op.patch_value;
-                        if (!val) continue;
-                        if (Array.isArray(val.content_block)) {
-                            for (const block of val.content_block) {
-                                if (block.content && block.content.text_block && typeof block.content.text_block.text === "string") {
-                                    if (block.parent_id) {
-                                        reasoningText += block.content.text_block.text;
-                                    } else {
-                                        text += block.content.text_block.text;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (text || reasoningText) {
-                        completionText += text;
-                        if (isBuffering) {
-                            toolBuffer += text;
-                        } else {
-                            const delta: any = { role: "assistant" };
-                            if (text) delta.content = text;
-                            if (reasoningText) delta.reasoning_content = reasoningText;
-                            if (!text && reasoningText) {
-                                // OpenAI 标准中如果只有 reasoning，有时 content 会设置为 null 或者是没 content
-                                delta.content = null;
-                            }
-                            transStream.write(`data: ${JSON.stringify({
-                                id: convId,
-                                model: finalModelName,
-                                object: "chat.completion.chunk",
-                                choices: [{ index: 0, delta: delta, finish_reason: null }],
-                                created,
-                            })}\n\n`);
-                        }
-                    }
-                }
-                return;
-            }
-            if (event.event === "FULL_MSG_NOTIFY" || event.event === "STREAM_MSG_NOTIFY") {
-                // 可以从这里面解析出 conversation_id
-                const rawResult = _.attempt(() => JSON.parse(event.data));
-                if (!_.isError(rawResult)) {
-                    const cid = rawResult?.meta?.conversation_id || rawResult?.message?.conversation_id;
-                    if (cid && !convId) convId = cid;
-                }
-                return;
-            }
-            if (event.event === "STREAM_CHUNK") {
-                // 防止重复，直接忽略
                 return;
             }
             // ------------------------------------
@@ -2364,32 +1589,6 @@ function createTransStream(
         () => !transStream.closed && transStream.end("data: [DONE]\n\n")
     );
     return transStream;
-}
-
-/**
- * Token 分隔处理
- *
- * @param authorization 认证头字符串
- */
-function tokenSplit(authorization: string) {
-    return authorization.replace("Bearer ", "").split(",");
-}
-
-/**
- * 获取 Token 存活状态 (验证 refreshToken 是否有效)
- */
-async function getTokenLiveStatus(refreshToken: string) {
-    const context = normalizeAccount(refreshToken);
-    const result = await request("POST", "/passport/account/info/v2", context, {
-        params: {
-            account_sdk_source: "web"
-        }
-    });
-    try {
-        return !!(result && (result as any).user_id);
-    } catch (err) {
-        return false;
-    }
 }
 
 export default {

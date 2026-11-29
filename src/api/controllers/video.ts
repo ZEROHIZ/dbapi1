@@ -2,39 +2,54 @@
  * @file video.ts
  * @description 视频生成服务控制器。
  * 核心职责：
- * 1. 封装向豆包（Doubao）发送的文生视频/图生视频（多模态）请求，自动解析账号级与全局模型映射（ModelManager backendModel）。
+ * 1. 基于公共豆包客户端与上传器封装文生视频/图生视频（多模态）请求，自动解析账号级与全局模型映射（ModelManager backendModel），并支持按需异步开启视频调试跟踪。
  * 2. 维持与豆包的消息拉取及状态轮询（IM-based polling），保证无水印视频的准确抓取与后置用量扣减。
  * 3. 实时审查轮询期间豆包 Bot 返回的警告消息（包含侵权、违规、版权受限、肖像保护/真实人脸等），严格过滤用户侧发送的免责确认消息与平台正常授权声明，在触发真实安全策略时快速中断并向客户端报告错误。
  * 4. 驱动多轮自适应握手循环，自动处理【免责声明文本】与【确认生成卡片按钮】（含发送失败自动补发重试），若握手后未真正触发视频渲染则快速失败（Fail-Fast），拒绝进入无效轮询。
  * 5. 安全匹配 AISpace 无水印高清视频直链，支持轻量重试以兼容云空间归档延迟，严格校验当前 vid 并杜绝任何历史节点错配，失败时优雅降级为原始去水印直链。
  */
 import { PassThrough } from "stream";
-import crypto from "crypto";
 import path from "path";
 import _ from "lodash";
-import mime from "mime";
-import axios, { AxiosRequestConfig, AxiosResponse } from "axios";
-import fs from "fs"; // 移到顶部
+import fs from "fs";
 
 import APIException from "@/lib/exceptions/APIException.ts";
 import EX from "@/api/consts/exceptions.ts";
 import { createParser } from "eventsource-parser";
 import logger from "@/lib/logger.ts";
 import util from "@/lib/util.ts";
-import { logRequest } from "@/lib/debug-logger.ts";
-import { appendDumpText, dumpObject } from "@/lib/debug-dumper.ts";
-import images from "@/api/controllers/images.ts";
 import TokenCounter from "@/lib/token-counter.ts";
 import AccountManager from "@/lib/account-manager.ts";
+import {
+    AccountContext,
+    DOUBAO_ASSISTANT_ID,
+    DOUBAO_BOT_ID,
+    DOUBAO_DEFAULT_FP,
+    DOUBAO_VERSION_CODE,
+    doubaoRequest,
+    getTokenLiveStatus,
+    normalizeAccount,
+    removeConversation,
+    tokenSplit,
+} from "@/doubao/client.ts";
+import { uploadFile } from "@/doubao/uploader.ts";
 
 // 模型名称
 const MODEL_NAME = "doubao-video";
-// 默认的AgentID (视频可能使用不同的ID，暂时复用或使用通用ID)
-const DEFAULT_ASSISTANT_ID = "497858";
-// 版本号
-const VERSION_CODE = "20800";
-// PC版本
-const PC_VERSION = "3.29.7";
+const DEFAULT_ASSISTANT_ID = DOUBAO_ASSISTANT_ID;
+const VERSION_CODE = DOUBAO_VERSION_CODE;
+
+const DEBUG_VIDEO_TRACE_ENABLED = process.env.DEBUG_VIDEO_TRACE === "1";
+const DEBUG_VIDEO_TRACE_PATH = path.join(process.cwd(), "logs", "debug_video_trace.log");
+
+function traceVideoDebug(line: string) {
+    if (!DEBUG_VIDEO_TRACE_ENABLED) return;
+    fs.promises.appendFile(DEBUG_VIDEO_TRACE_PATH, line).catch(() => {});
+}
+
+async function request(method: string, uri: string, context: AccountContext, options: any = {}) {
+    return doubaoRequest(method, uri, context, options, "Video Request");
+}
 
 /**
  * 映射前端输入的模型名（或自定义映射模型 ID）到豆包官方模型名
@@ -54,181 +69,7 @@ function mapModelName(model?: string, accountId?: string): string {
     throw new APIException(EX.API_REQUEST_FAILED, `Unsupported model: ${model}${mapped !== model ? ` (mapped to: ${mapped})` : ""}. Supported models are: sdmini, sdfast, seedance_v2.0_mini, seedance_v2.0, seedance_v2.0_std`);
 }
 
-// 定义账号上下文接口，用于传递指纹信息
-interface AccountContext {
-    token: string;
-    deviceId: string;
-    webId: string;
-    userId: string;
-}
-
 type VideoReferenceImage = string | string[];
-
-// 最大重试次数
-const MAX_RETRY_COUNT = 0; // 调试阶段关闭重试，避免浪费额度
-// 重试延迟
-const RETRY_DELAY = 5000;
-// 伪装headers
-const FAKE_HEADERS = {
-    Accept: "*/*",
-    "Accept-Encoding": "gzip, deflate, br, zstd",
-    "Accept-language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Cache-control": "no-cache",
-    "Last-event-id": "undefined",
-    Origin: "https://www.doubao.com",
-    Pragma: "no-cache",
-    Priority: "u=1, i",
-    Referer: "https://www.doubao.com",
-    "Sec-Ch-Ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
-    "Sec-Ch-Ua-Mobile": "?0",
-    "Sec-Ch-Ua-Platform": '"Windows"',
-    "Sec-Fetch-Dest": "empty",
-    "Sec-Fetch-Mode": "cors",
-    "Sec-Fetch-Site": "same-origin",
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-};
-
-/**
- * 格式化账号信息
- */
-function normalizeAccount(account: string | any): AccountContext {
-    if (typeof account === "string") {
-        return {
-            token: account,
-            deviceId: `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
-            webId: `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
-            userId: util.uuid(false)
-        };
-    }
-    return {
-        token: account.token,
-        deviceId: account.deviceId || `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
-        webId: account.webId || `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
-        userId: account.userId || util.uuid(false)
-    };
-}
-
-/**
- * 获取缓存中的access_token
- */
-async function acquireToken(refreshToken: string): Promise<string> {
-    return refreshToken;
-}
-
-/**
- * 生成伪msToken
- */
-function generateFakeMsToken() {
-    const bytes = crypto.randomBytes(96);
-    return bytes
-        .toString("base64")
-        .replace(/\+/g, "-")
-        .replace(/\//g, "_")
-        .replace(/=/g, "");
-}
-
-/**
- * 生成伪a_bogus
- */
-function generateFakeABogus() {
-    return `mf-${util.generateRandomString({ length: 34, })}-${util.generateRandomString({ length: 6, })}`;
-}
-
-/**
- * 移除会话
- */
-async function removeConversation(
-    convId: string,
-    context: AccountContext
-) {
-    if (!convId || convId === "0") {
-        logger.warn(`会话 ID 为空，跳过删除逻辑。`);
-        return;
-    }
-    try {
-        const params = {
-            msToken: generateFakeMsToken(),
-            a_bogus: generateFakeABogus()
-        };
-
-        // 添加必要的请求头
-        const headers = {
-            Referer: `https://www.doubao.com/chat/${convId}`,
-            "Agw-js-conv": "str",
-            "Sec-Ch-Ua": "\"Not;A=Brand\";v=\"99\", \"Google Chrome\";v=\"139\", \"Chromium\";v=\"139\""
-        };
-        await request("POST", "/samantha/thread/delete", context, {
-            data: {
-                conversation_id: convId
-            },
-            params,
-            headers
-        });
-        logger.success(`会话 ${convId} 删除成功`);
-    } catch (err) {
-        logger.error(`删除会话 ${convId} 失败:`, err);
-    }
-}
-
-/**
- * 生成cookie
- */
-function generateCookie(refreshToken: string) {
-    return [
-        `sessionid=${refreshToken}`,
-        `sessionid_ss=${refreshToken}`,
-    ].join("; ");
-}
-
-/**
- * 请求doubao
- */
-async function request(method: string, uri: string, context: AccountContext, options: AxiosRequestConfig = {}) {
-    const token = await acquireToken(context.token);
-    const requestConfig: AxiosRequestConfig = {
-        method,
-        url: `https://www.doubao.com${uri}`,
-        params: {
-            aid: DEFAULT_ASSISTANT_ID,
-            device_id: context.deviceId,
-            device_platform: "web",
-            doubao_device_platform: "web",
-            doubao_pc_version: PC_VERSION,
-            language: "zh",
-            pc_version: PC_VERSION,
-            pkg_type: "release_version",
-            real_aid: DEFAULT_ASSISTANT_ID,
-            region: "CN",
-            samantha_web: 1,
-            sys_region: "CN",
-            tea_uuid: context.webId,
-            tz_name: "Asia/Shanghai",
-            "use-olympus-account": 1,
-            version_code: VERSION_CODE,
-            web_id: context.webId,
-            web_platform: "browser",
-            web_tab_id: util.uuid(),
-            ...(options.params || {})
-        },
-        headers: {
-            ...FAKE_HEADERS,
-            Cookie: generateCookie(token),
-            "X-Flow-Trace": `04-${util.uuid()}-${util.uuid().substring(0, 16)}-01`,
-            ...(options.headers || {})
-        },
-        timeout: 15000,
-        validateStatus: () => true,
-        ..._.omit(options, "params", "headers"),
-    };
-
-    logger.info(`[Video Request] DeviceID: ${context.deviceId} | WebID: ${context.webId}`);
-    logRequest(requestConfig.method || method, requestConfig.url || uri, requestConfig.params, requestConfig.headers, requestConfig.data);
-
-    const response = await axios.request(requestConfig);
-    if (options.responseType == "stream")
-        return response;
-    return checkResult(response);
-}
 
 
 /**
@@ -538,7 +379,7 @@ async function createVideoCompletion(
             try {
                 const refImages = Array.isArray(image) ? image : [image];
                 const uploadResults = await Promise.all(
-                    refImages.map(img => images.uploadFile(img, context as any))
+                    refImages.map(img => uploadFile(img, context))
                 );
                 for (const refImage of uploadResults) {
                     if (refImage && refImage.file_url?.url) {
@@ -641,7 +482,7 @@ async function createVideoCompletion(
                 client_meta: {
                     local_conversation_id: `local_${util.generateRandomString({ length: 16, charset: "numeric" })}`,
                     conversation_id: "",
-                    bot_id: "7338286299411103781",
+                    bot_id: DOUBAO_BOT_ID,
                     last_section_id: "",
                     last_message_index: null
                 },
@@ -714,7 +555,7 @@ async function createVideoCompletion(
                 },
                 ext: {
                     answer_with_suggest: "0",
-                    fp: context.webId || "verify_mo74hegl_65XSbmNq_VzEk_4xVN_82vA_eSxvgTxd2Jbb",
+                    fp: context.webId || DOUBAO_DEFAULT_FP,
                     collection_id: "",
                     conversation_init_option: JSON.stringify({ need_ack_conversation: true }),
                     commerce_credit_config_enable: "0",
@@ -913,7 +754,7 @@ async function createVideoCompletionStream(
             try {
                 const refImages = Array.isArray(image) ? image : [image];
                 const uploadResults = await Promise.all(
-                    refImages.map(img => images.uploadFile(img, context as any))
+                    refImages.map(img => uploadFile(img, context))
                 );
                 for (const refImage of uploadResults) {
                     if (refImage && refImage.file_url?.url) {
@@ -1070,7 +911,7 @@ async function createVideoCompletionStream(
                 },
                 ext: {
                     answer_with_suggest: "0",
-                    fp: context.webId || "verify_mo74hegl_65XSbmNq_VzEk_4xVN_82vA_eSxvgTxd2Jbb",
+                    fp: context.webId || DOUBAO_DEFAULT_FP,
                     collection_id: "",
                     conversation_init_option: JSON.stringify({ need_ack_conversation: true }),
                     commerce_credit_config_enable: "0",
@@ -1146,14 +987,6 @@ async function createVideoCompletionStream(
         logger.error(`流式视频生成响应错误: ${err.stack || String(err)}`);
         throw err;
     });
-}
-
-function checkResult(result: AxiosResponse) {
-    if (!result.data) return null;
-    const { code, msg, data } = result.data;
-    if (!_.isFinite(code)) return result.data;
-    if (code === 0) return data;
-    throw new APIException(EX.API_REQUEST_FAILED, `[请求doubao失败]: ${msg}`);
 }
 
 /**
@@ -1299,7 +1132,7 @@ async function sendVideoConfirmRequest(
                 client_meta: {
                     local_conversation_id: localConvId,
                     conversation_id: convId,
-                    bot_id: "7338286299411103781",
+                    bot_id: DOUBAO_BOT_ID,
                     last_section_id: sectionId || "",
                     last_message_index: null
                 },
@@ -1375,7 +1208,7 @@ async function sendVideoConfirmRequest(
                 },
                 ext: {
                     answer_with_suggest: "0",
-                    fp: context.webId || "verify_mo74hegl_65XSbmNq_VzEk_4xVN_82vA_eSxvgTxd2Jbb",
+                    fp: context.webId || DOUBAO_DEFAULT_FP,
                     collection_id: "",
                     conversation_init_option: JSON.stringify({ need_ack_conversation: false }),
                     commerce_credit_config_enable: "0",
@@ -1450,7 +1283,7 @@ async function sendTextConfirmRequest(
                 client_meta: {
                     local_conversation_id: localConvId,
                     conversation_id: convId,
-                    bot_id: "7338286299411103781",
+                    bot_id: DOUBAO_BOT_ID,
                     last_section_id: sectionId || "",
                     last_message_index: null
                 },
@@ -1526,7 +1359,7 @@ async function sendTextConfirmRequest(
                 },
                 ext: {
                     answer_with_suggest: "0",
-                    fp: context.webId || "verify_mo74hegl_65XSbmNq_VzEk_4xVN_82vA_eSxvgTxd2Jbb",
+                    fp: context.webId || DOUBAO_DEFAULT_FP,
                     collection_id: "",
                     conversation_init_option: JSON.stringify({ need_ack_conversation: false }),
                     commerce_credit_config_enable: "0",
@@ -1558,10 +1391,7 @@ async function sendTextConfirmRequest(
  */
 
 async function receiveStream(stream: any): Promise<any> {
-    const logPath = path.join(process.cwd(), "debug_video_trace.log");
-
-    // 写入开始标记
-    fs.appendFileSync(logPath, `\n\n--- [${new Date().toISOString()}] NEW STREAM START ---\n`);
+    traceVideoDebug(`\n\n--- [${new Date().toISOString()}] NEW STREAM START ---\n`);
 
     let temp = Buffer.from('');
     const videos: Array<{ vid?: string; cover?: string; url?: string }> = [];
@@ -1596,7 +1426,7 @@ async function receiveStream(stream: any): Promise<any> {
         };
         let isEnd = false;
         const finalize = () => {
-            fs.appendFileSync(logPath, `[FINALIZE] Final ID: ${data.id}, SectionID: ${capturedSectionId}, HasVideoGen: ${hasVideoGen}, Videos Count: ${videos.length}\n`);
+            traceVideoDebug(`[FINALIZE] Final ID: ${data.id}, SectionID: ${capturedSectionId}, HasVideoGen: ${hasVideoGen}, Videos Count: ${videos.length}\n`);
             data.choices[0].message.content = (data.choices[0].message.content || "").replace(/\n$/, "");
             if (videos.length > 0) {
                 data.choices[0].message.videos = videos;
@@ -1621,11 +1451,10 @@ async function receiveStream(stream: any): Promise<any> {
 
                 // --- 1. 暴力正则提取 ID (增强版，支持转义引号) ---
                 if (!data.id && rawStr) {
-                    // 匹配 "conversation_id":"数字" 或 \"conversation_id\":\"数字\"
                     const match = rawStr.match(/\\?"conversation_id\\?":\\?"(\d+)\\?"/);
                     if (match && match[1]) {
                         data.id = match[1];
-                        fs.appendFileSync(logPath, `[MATCH SUCCESS] Regex caught ID: ${data.id}\n`);
+                        traceVideoDebug(`[MATCH SUCCESS] Regex caught ID: ${data.id}\n`);
                         logger.success(`[Video] 暴力抓取成功: ${data.id}`);
                     }
                 }
@@ -1735,24 +1564,22 @@ async function receiveStream(stream: any): Promise<any> {
                                 if (vid && !emittedKeys.has(vid)) {
                                     emittedKeys.add(vid);
                                     videos.push({ vid, cover, url });
-                                    fs.appendFileSync(logPath, `[VIDEO INFO FOUND] VID: ${vid}\n`);
+                                    traceVideoDebug(`[VIDEO INFO FOUND] VID: ${vid}\n`);
                                 }
                             }
                         });
                     }
                 }
-            } catch (err) {
-                fs.appendFileSync(logPath, `[PARSER ERROR] ${err.message}\n`);
+            } catch (err: any) {
+                traceVideoDebug(`[PARSER ERROR] ${err.message}\n`);
                 reject(err);
             }
         });
 
         stream.on("data", (buffer: any) => {
             const bufferStr = buffer.toString();
-            // 1. 记录原始块（必须第一时间记录）
-            fs.appendFileSync(logPath, `[RAW CHUNK RECEIVED] len=${bufferStr.length}, content=${bufferStr}\n`);
+            traceVideoDebug(`[RAW CHUNK RECEIVED] len=${bufferStr.length}, content=${bufferStr}\n`);
 
-            // 提取二次授权确认信息与 Section ID
             if (!creationBtnRelyInfo) {
                 const info = extractCreationBtnRelyInfo(bufferStr);
                 if (info) creationBtnRelyInfo = info;
@@ -1767,27 +1594,22 @@ async function receiveStream(stream: any): Promise<any> {
                 hasVideoGen = true;
             }
 
-            // 2. 立即进行正则提取 ID，并记录结果
             const match = bufferStr.match(/\\?"conversation_id\\?":\\?"(\d+)\\?"/);
             if (match && match[1]) {
                 const capturedId = match[1];
                 if (!data.id) data.id = capturedId;
-                fs.appendFileSync(logPath, `[REGEX MATCH SUCCESS] Found ID: ${capturedId}\n`);
+                traceVideoDebug(`[REGEX MATCH SUCCESS] Found ID: ${capturedId}\n`);
                 logger.info(`[Video] 抓取到 ID: ${capturedId}`);
-            } else {
-                fs.appendFileSync(logPath, `[REGEX MATCH FAIL] This chunk contains no ID\n`);
             }
 
-            // 3. 喂给解析器并记录
-            fs.appendFileSync(logPath, `[FEEDING PARSER]...\n`);
             parser.feed(bufferStr);
         });
         stream.once("error", (err: any) => {
-            fs.appendFileSync(logPath, `[STREAM ERROR] ${err.stack}\n`);
+            traceVideoDebug(`[STREAM ERROR] ${err.stack}\n`);
             reject(err);
         });
         stream.once("close", () => {
-            fs.appendFileSync(logPath, `[STREAM CLOSED]\n`);
+            traceVideoDebug(`[STREAM CLOSED]\n`);
             finalize();
             if (!data.id && !data.choices[0].message.content && videos.length === 0) {
                 reject(new APIException(EX.API_REQUEST_FAILED, "RETRY_GENERATION_EMPTY: 会话 ID 为空且内容为空，说明生成识别需重试"));
@@ -1996,10 +1818,7 @@ function createTransStream(stream: any, endCallback?: Function, context?: any, a
     });
 
     stream.on("data", (buffer: any) => {
-        try {
-            const tracePath = path.join(process.cwd(), "debug_video_trace.log");
-            fs.appendFileSync(tracePath, `[TRANS STREAM RAW CHUNK] len=${buffer.length}, content=${buffer.toString()}\n`);
-        } catch (e) {}
+        traceVideoDebug(`[TRANS STREAM RAW CHUNK] len=${buffer.length}, content=${buffer.toString()}\n`);
 
         if (buffer.toString().indexOf('') !== -1) {
             temp = Buffer.concat([temp, buffer]);
@@ -2021,31 +1840,6 @@ function createTransStream(stream: any, endCallback?: Function, context?: any, a
     });
     return transStream;
 }
-
-/**
- * Token切分
- */
-function tokenSplit(authorization: string) {
-    return authorization.replace("Bearer ", "").split(",");
-}
-
-/**
- * 获取Token存活状态
- */
-async function getTokenLiveStatus(refreshToken: string) {
-    const context = normalizeAccount(refreshToken);
-    const result = await request("POST", "/passport/account/info/v2", context, {
-        params: {
-            account_sdk_source: "web"
-        }
-    });
-    try {
-        return !!(result && (result as any).user_id);
-    } catch (err) {
-        return false;
-    }
-}
-
 
 export default {
     createVideoCompletion,

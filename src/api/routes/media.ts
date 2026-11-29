@@ -1,6 +1,6 @@
 /**
  * @file media.ts
- * @description 异步多媒体生成路由（图片、视频、音乐），负责异步任务创建、池化模型存在性校验、模型映射解析、账号池调度与任务状态查询。
+ * @description 异步多媒体生成路由（图片、视频、音乐），通过 route-executor 统一鉴权，负责异步任务创建、模型校验、账号池调度与任务状态查询。
  */
 
 import _ from "lodash";
@@ -15,10 +15,12 @@ import video from "@/api/controllers/video.ts";
 import music from "@/api/controllers/music.ts";
 import miaoxiangmusic from "@/api/controllers/miaoxiangmusic.ts";
 import openaiProxy from "@/api/controllers/openai-proxy.ts";
-import AccountManager from "@/lib/account-manager.ts";
+import AccountManager, { RequestType } from "@/lib/account-manager.ts";
 import ModelManager from "@/lib/model-manager.ts";
 import JimengModelManager from "@/lib/jimeng-model-manager.ts";
 import requestLogger from "@/lib/request-logger.ts";
+import logger from "@/lib/logger.ts";
+import { resolveRouteAuth } from "@/lib/route-executor.ts";
 
 function isMiaoxiangModel(model?: string, accountId?: string): boolean {
     if (!model) return false;
@@ -29,49 +31,18 @@ function isMiaoxiangModel(model?: string, accountId?: string): boolean {
     return miaoxiangmusic.MIAOXIANG_MODELS.some(m => m.modelName.toLowerCase().replace(/\s+/g, "") === normalized);
 }
 
-async function getImageAccount(authHeader: string, model: string): Promise<{ account: any; pooled: boolean }> {
-    if (authHeader.includes("pooled") || authHeader.length < 20) {
+async function acquireAccountByAuth(authHeader: string, type: RequestType, model?: string): Promise<{ account: any; pooled: boolean }> {
+    const auth = resolveRouteAuth(authHeader);
+    if (!auth.ok) {
+        throw new Error((auth.response.body as any)?.msg || "Unauthorized");
+    }
+    if (auth.isPooled) {
         return {
-            account: await AccountManager.acquireToken("image", model),
+            account: await AccountManager.acquireToken(type, model),
             pooled: true
         };
     }
-
-    const tokens = images.tokenSplit(authHeader);
-    const rawToken = _.sample(tokens) || "";
-    if (!rawToken) throw new Error("Invalid Authorization Token");
-    const matchedAccount = AccountManager.getAccountByToken(rawToken);
-    return { account: matchedAccount || rawToken, pooled: false };
-}
-
-async function getVideoAccount(authHeader: string, model?: string): Promise<{ account: any; pooled: boolean }> {
-    if (authHeader.includes("pooled") || authHeader.length < 20) {
-        return {
-            account: await AccountManager.acquireToken("video", model),
-            pooled: true
-        };
-    }
-
-    const tokens = video.tokenSplit(authHeader);
-    const rawToken = _.sample(tokens) || "";
-    if (!rawToken) throw new Error("Invalid Authorization Token");
-    const matchedAccount = AccountManager.getAccountByToken(rawToken);
-    return { account: matchedAccount || rawToken, pooled: false };
-}
-
-async function getMusicAccount(authHeader: string, model?: string): Promise<{ account: any; pooled: boolean }> {
-    if (authHeader.includes("pooled") || authHeader.length < 20) {
-        return {
-            account: await AccountManager.acquireToken("music", model),
-            pooled: true
-        };
-    }
-
-    const tokens = music.tokenSplit(authHeader);
-    const rawToken = _.sample(tokens) || "";
-    if (!rawToken) throw new Error("Invalid Authorization Token");
-    const matchedAccount = AccountManager.getAccountByToken(rawToken);
-    return { account: matchedAccount || rawToken, pooled: false };
+    return { account: auth.account, pooled: false };
 }
 
 function getAssistantId(account: any, model?: string) {
@@ -109,6 +80,8 @@ export default {
     post: {
         "/generations/tasks/query": async (request: Request) => {
             request.validate("headers.authorization", _.isString);
+            const auth = resolveRouteAuth(request.headers.authorization || "");
+            if (!auth.ok) return auth.response;
             const taskId = request.body?.task_id || request.body?.id || request.body?.prompt;
             if (!_.isString(taskId) || !taskId.trim()) {
                 return new Response({ code: 400, message: "task_id is required", data: null }, { statusCode: 400 });
@@ -130,8 +103,11 @@ export default {
                 .validate("headers.authorization", _.isString);
 
             const authHeader = request.headers.authorization || "";
+            const auth = resolveRouteAuth(authHeader);
+            if (!auth.ok) return auth.response;
+
             const reqModel = request.body.model;
-            const isPooledReq = authHeader.includes("pooled") || authHeader.length < 20;
+            const isPooledReq = auth.isPooled;
             const isJimengReq = JimengModelManager.getEnabledModels().some(m => m.id === reqModel) ||
                                 (reqModel && reqModel.startsWith("jimeng-")) ||
                                 reqModel === "nanobanana" ||
@@ -200,7 +176,7 @@ export default {
             const task = await mediaTaskManager.createTask("image", body, async () => {
                 return runWithRetries(async () => {
                     const authHeader = request.headers.authorization || "";
-                    const { account, pooled } = await getImageAccount(authHeader, body.model);
+                    const { account, pooled } = await acquireAccountByAuth(authHeader, "image", body.model);
                     const matchedAccount = (!pooled && typeof account !== 'string') ? account : null;
                     const accountDisplay = AccountManager.getAccountDisplayName(matchedAccount?.id || account?.id || "") || (account?.name || (pooled ? "公共渠道池" : "自选渠道"));
                     try {
@@ -251,8 +227,7 @@ export default {
                             if (targetAccount) {
                                 targetAccount.usageImage = targetAccount.limitImage > 0 ? targetAccount.limitImage : 99999;
                                 await AccountManager.saveAccounts();
-                                const l = require('@/lib/logger.ts').default;
-                                l.warn(`[API] 账号 [${targetAccount.name}] 达到图片生成次数上限，已更新用量并保存`);
+                                logger.warn(`[API] 账号 [${targetAccount.name}] 达到图片生成次数上限，已更新用量并保存`);
                             }
                         }
                         throw err;
@@ -285,6 +260,9 @@ export default {
                 .validate("body.duration", _.isNumber)
                 .validate("body.image", (v) => _.isUndefined(v) || _.isString(v) || (_.isArray(v) && v.every(_.isString)))
                 .validate("headers.authorization", _.isString);
+
+            const videoAuth = resolveRouteAuth(request.headers.authorization || "");
+            if (!videoAuth.ok) return videoAuth.response;
 
             const body = { ...request.body, stream: false };
             const model = body.model;
@@ -328,7 +306,7 @@ export default {
             const task = await mediaTaskManager.createTask("video", body, async () => {
                 return runWithRetries(async () => {
                     const authHeader = request.headers.authorization || "";
-                    const { account, pooled } = await getVideoAccount(authHeader, routeModel);
+                    const { account, pooled } = await acquireAccountByAuth(authHeader, "video", routeModel);
                     const matchedAccount = (!pooled && typeof account !== 'string') ? account : null;
                     const accountDisplay = AccountManager.getAccountDisplayName(matchedAccount?.id || account?.id || "") || (account?.name || (pooled ? "公共渠道池" : "自选渠道"));
                     try {
@@ -380,8 +358,7 @@ export default {
                             if (targetAccount) {
                                 targetAccount.usageVideo = targetAccount.limitVideo > 0 ? targetAccount.limitVideo : 99999;
                                 await AccountManager.saveAccounts();
-                                const l = require('@/lib/logger.ts').default;
-                                l.warn(`[API] 账号 [${targetAccount.name}] 达到视频生成次数上限，已更新用量并保存`);
+                                logger.warn(`[API] 账号 [${targetAccount.name}] 达到视频生成次数上限，已更新用量并保存`);
                             }
                         }
                         throw err;
@@ -417,6 +394,9 @@ export default {
                 .validate("body.gender", (v) => _.isUndefined(v) || _.isString(v))
                 .validate("body.generation_type", (v) => _.isUndefined(v) || _.isString(v))
                 .validate("headers.authorization", _.isString);
+
+            const musicAuth = resolveRouteAuth(request.headers.authorization || "");
+            if (!musicAuth.ok) return musicAuth.response;
 
             const body = { ...request.body, stream: false };
             const model = body.model || "doubao-music";
@@ -459,7 +439,7 @@ export default {
             const task = await mediaTaskManager.createTask("music", body, async () => {
                 return runWithRetries(async () => {
                     const authHeader = request.headers.authorization || "";
-                    const { account, pooled } = await getMusicAccount(authHeader, model);
+                    const { account, pooled } = await acquireAccountByAuth(authHeader, "music", model);
                     const matchedAccount = (!pooled && typeof account !== 'string') ? account : null;
                     const accountDisplay = AccountManager.getAccountDisplayName(matchedAccount?.id || account?.id || "") || (account?.name || (pooled ? "公共渠道池" : "自选渠道"));
                     try {
@@ -509,8 +489,7 @@ export default {
                             if (targetAccount) {
                                 targetAccount.usageMusic = targetAccount.limitMusic > 0 ? targetAccount.limitMusic : 99999;
                                 await AccountManager.saveAccounts();
-                                const l = require('@/lib/logger.ts').default;
-                                l.warn(`[API] 账号 [${targetAccount.name}] 达到音乐生成次数上限，已更新用量并保存`);
+                                logger.warn(`[API] 账号 [${targetAccount.name}] 达到音乐生成次数上限，已更新用量并保存`);
                             }
                         }
                         throw err;

@@ -1,8 +1,9 @@
 /**
  * @file admin.ts
- * @description 管理后台路由，包含仪表盘统计、账号配置管理、模型管理以及系统操作接口（如服务重启、文件清理等）。
+ * @description 管理后台路由，包含带密码校验的仪表盘统计、账号/模型/安全配置管理（脱敏返回）以及系统操作接口。
  */
 
+import _ from "lodash";
 import AccountManager from "@/lib/account-manager.ts";
 import SuccessfulBody from "@/lib/response/SuccessfulBody.ts";
 import fs from "fs-extra";
@@ -11,6 +12,8 @@ import path from "path";
 import environment from "@/lib/environment.ts";
 import ResponsePolicyManager from "@/lib/response-policy.ts";
 import ModelManager from "@/lib/model-manager.ts";
+import JimengModelManager from "@/lib/jimeng-model-manager.ts";
+import providerRegistry from "@/lib/provider-registry.ts";
 import TokenCounter from "@/lib/token-counter.ts";
 import mediaTaskManager from "@/lib/media-task-manager.ts";
 import BrowserProfileManager from "@/lib/browser-profile-manager.ts";
@@ -32,11 +35,11 @@ const getVersion = async () => {
  * @param req 请求对象
  */
 const checkAuth = (req: any) => {
-    const password = environment.adminPassword;
+    const password = environment.adminPassword || AccountManager.getSettings().adminPassword || "";
     if (!password) return true; // 未设置密码则不验证
 
     const auth = req.headers['authorization'] || '';
-    const token = auth.replace('Bearer ', '');
+    const token = auth.replace(/^Bearer\s+/i, '').trim();
     return token === password;
 };
 
@@ -68,6 +71,22 @@ const deleteBrowserAccountWithProfileCleanup = async (id: string) => {
     return new SuccessfulBody({ message: "Browser account deleted", cleanup });
 };
 
+const getAuthSummary = () => {
+    const settings = AccountManager.getSettings();
+    const items = AccountManager.getApiKeyItems();
+    const activeKeys = new Set([...environment.apiKeys, ...AccountManager.getActiveApiKeys()]);
+    const activeKeyCount = activeKeys.size;
+    return {
+        items,
+        envKeyCount: environment.apiKeys.length,
+        activeKeyCount,
+        allowDirectSession: environment.allowDirectSession && settings.allowDirectSession !== false,
+        envAllowDirectSession: environment.allowDirectSession,
+        hasAdminPassword: Boolean(environment.adminPassword || settings.adminPassword),
+        authMode: activeKeyCount > 0 ? "strict" : "compat"
+    };
+};
+
 export default {
     get: {
         '/admin': async () => {
@@ -96,7 +115,10 @@ export default {
         }),
         '/admin/settings': withAuth(async () => {
             const settings = AccountManager.getSettings();
-            return new SuccessfulBody(settings);
+            return new SuccessfulBody(_.omit(settings, ['adminPassword']));
+        }),
+        '/admin/api-keys': withAuth(async () => {
+            return new SuccessfulBody(getAuthSummary());
         }),
         '/admin/version': async () => { // 版本号允许公开查看
             const version = await getVersion();
@@ -111,12 +133,10 @@ export default {
             return new SuccessfulBody(models);
         }),
         '/admin/providers': withAuth(async () => {
-            const providerRegistry = require("@/lib/provider-registry.ts").default;
             const providers = providerRegistry.getAllProvidersInfo();
             return new SuccessfulBody(providers);
         }),
         '/admin/jimeng-models': withAuth(async () => {
-            const JimengModelManager = require("@/lib/jimeng-model-manager.ts").default;
             const models = JimengModelManager.getAllModels();
             return new SuccessfulBody(models);
         }),
@@ -188,12 +208,43 @@ export default {
     },
     post: {
         '/admin/login': async (req: any) => {
-            const { password } = req.body;
-            if (environment.adminPassword && password !== environment.adminPassword) {
+            const { password } = req.body || {};
+            const expectedPassword = environment.adminPassword || AccountManager.getSettings().adminPassword || "";
+            if (expectedPassword && password !== expectedPassword) {
                 return new Response({ code: 401, msg: "Invalid password" }, { statusCode: 401 });
             }
-            return new SuccessfulBody({ message: "Login successful", token: environment.adminPassword || "" });
+            return new SuccessfulBody({ message: "Login successful", token: expectedPassword || "" });
         },
+        '/admin/api-keys': withAuth(async (req: any) => {
+            const { name } = req.body || {};
+            const item = await AccountManager.createApiKey(typeof name === "string" ? name : "");
+            return new SuccessfulBody({ item, ...getAuthSummary() });
+        }),
+        '/admin/api-keys/:id': withAuth(async (req: any) => {
+            const { id } = req.params;
+            const { name, enabled, regenerate } = req.body || {};
+            const item = await AccountManager.updateApiKey(id, {
+                name: typeof name === "string" ? name : undefined,
+                enabled: typeof enabled === "boolean" ? enabled : undefined,
+                regenerate: regenerate === true
+            });
+            if (!item) {
+                return new Response({ code: 404, msg: "API Key not found" }, { statusCode: 404 });
+            }
+            return new SuccessfulBody({ item, ...getAuthSummary() });
+        }),
+        '/admin/auth/config': withAuth(async (req: any) => {
+            const { allowDirectSession, adminPassword } = req.body || {};
+            const updates: Record<string, any> = {};
+            if (typeof allowDirectSession === "boolean") {
+                updates.allowDirectSession = allowDirectSession;
+            }
+            if (typeof adminPassword === "string" && adminPassword.trim()) {
+                updates.adminPassword = adminPassword.trim();
+            }
+            await AccountManager.saveSettings(updates);
+            return new SuccessfulBody(getAuthSummary());
+        }),
         '/admin/accounts': withAuth(async (req: any) => {
             try {
                 const body = req.body;
@@ -374,7 +425,6 @@ export default {
             return new SuccessfulBody({ message: "Model saved" });
         }),
         '/admin/jimeng-models': withAuth(async (req: any) => {
-            const JimengModelManager = require("@/lib/jimeng-model-manager.ts").default;
             const model = req.body;
             const { oldId } = req.query;
             
@@ -445,10 +495,17 @@ export default {
             return new SuccessfulBody({ message: "Model deleted" });
         }),
         '/admin/jimeng-models/:id': withAuth(async (req: any) => {
-            const JimengModelManager = require("@/lib/jimeng-model-manager.ts").default;
             const { id } = req.params;
             await JimengModelManager.deleteModel(id);
             return new SuccessfulBody({ message: "Jimeng model deleted" });
+        }),
+        '/admin/api-keys/:id': withAuth(async (req: any) => {
+            const { id } = req.params;
+            const deleted = await AccountManager.deleteApiKey(id);
+            if (!deleted) {
+                return new Response({ code: 404, msg: "API Key not found" }, { statusCode: 404 });
+            }
+            return new SuccessfulBody(getAuthSummary());
         })
     }
 };

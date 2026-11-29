@@ -1,28 +1,33 @@
+/**
+ * @file music.ts
+ * @description 豆包音乐生成控制器，负责音乐生成请求构造、流式/轮询音频链接提取与会话清理。
+ */
 import { PassThrough } from "stream";
-import crypto from "crypto";
 import _ from "lodash";
-import axios, { AxiosRequestConfig, AxiosResponse } from "axios";
 import { createParser } from "eventsource-parser";
 
 import APIException from "@/lib/exceptions/APIException.ts";
 import EX from "@/api/consts/exceptions.ts";
 import logger from "@/lib/logger.ts";
 import util from "@/lib/util.ts";
-import { logRequest } from "@/lib/debug-logger.ts";
-import AccountManager from "@/lib/account-manager.ts";
 import TokenCounter from "@/lib/token-counter.ts";
+import {
+    AccountContext,
+    DOUBAO_ASSISTANT_ID,
+    DOUBAO_VERSION_CODE,
+    doubaoRequest,
+    generateFakeABogus,
+    generateFakeMsToken,
+    getTokenLiveStatus,
+    normalizeAccount,
+    removeConversation,
+    tokenSplit,
+} from "@/doubao/client.ts";
+import { extractConversationId } from "@/doubao/sse.ts";
 
 const MODEL_NAME = "doubao-music";
-const DEFAULT_ASSISTANT_ID = "497858";
-const VERSION_CODE = "20800";
-const PC_VERSION = "2.44.0";
-
-interface AccountContext {
-    token: string;
-    deviceId: string;
-    webId: string;
-    userId: string;
-}
+const DEFAULT_ASSISTANT_ID = DOUBAO_ASSISTANT_ID;
+const VERSION_CODE = DOUBAO_VERSION_CODE;
 
 interface MusicParams {
     model?: string;
@@ -43,145 +48,8 @@ export interface MusicItem {
     lyric?: string;
 }
 
-const FAKE_HEADERS = {
-    Accept: "*/*",
-    "Accept-Encoding": "gzip, deflate, br, zstd",
-    "Accept-language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Cache-control": "no-cache",
-    "Last-event-id": "undefined",
-    Origin: "https://www.doubao.com",
-    Pragma: "no-cache",
-    Priority: "u=1, i",
-    Referer: "https://www.doubao.com",
-    "Sec-Ch-Ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
-    "Sec-Ch-Ua-Mobile": "?0",
-    "Sec-Ch-Ua-Platform": '"Windows"',
-    "Sec-Fetch-Dest": "empty",
-    "Sec-Fetch-Mode": "cors",
-    "Sec-Fetch-Site": "same-origin",
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-};
-
-function normalizeAccount(account: string | any): AccountContext {
-    if (typeof account === "string") {
-        return {
-            token: account,
-            deviceId: `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
-            webId: `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
-            userId: util.uuid(false)
-        };
-    }
-    return {
-        token: account.token,
-        deviceId: account.deviceId || `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
-        webId: account.webId || `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
-        userId: account.userId || util.uuid(false)
-    };
-}
-
-async function acquireToken(refreshToken: string): Promise<string> {
-    return refreshToken;
-}
-
-function generateFakeMsToken() {
-    return crypto.randomBytes(96)
-        .toString("base64")
-        .replace(/\+/g, "-")
-        .replace(/\//g, "_")
-        .replace(/=/g, "");
-}
-
-function generateFakeABogus() {
-    return `mf-${util.generateRandomString({ length: 34 })}-${util.generateRandomString({ length: 6 })}`;
-}
-
-function generateCookie(refreshToken: string) {
-    return [
-        `sessionid=${refreshToken}`,
-        `sessionid_ss=${refreshToken}`,
-    ].join("; ");
-}
-
-async function removeConversation(convId: string, context: AccountContext) {
-    if (!convId || convId === "0") return;
-    try {
-        await request("POST", "/samantha/thread/delete", context, {
-            params: {
-                msToken: generateFakeMsToken(),
-                a_bogus: generateFakeABogus()
-            },
-            data: {
-                conversation_id: convId
-            },
-            headers: {
-                Referer: `https://www.doubao.com/chat/${convId}`,
-                "agw-js-conv": "str"
-            }
-        });
-        logger.success(`[Music] 会话 ${convId} 删除成功`);
-    } catch (err) {
-        logger.error(`[Music] 删除会话 ${convId} 失败:`, err);
-    }
-}
-
-async function request(method: string, uri: string, context: AccountContext, options: AxiosRequestConfig = {}) {
-    const token = await acquireToken(context.token);
-    const requestConfig: AxiosRequestConfig = {
-        method,
-        url: `https://www.doubao.com${uri}`,
-        params: {
-            aid: DEFAULT_ASSISTANT_ID,
-            device_id: context.deviceId,
-            device_platform: "web",
-            language: "zh",
-            pc_version: PC_VERSION,
-            pkg_type: "release_version",
-            real_aid: DEFAULT_ASSISTANT_ID,
-            region: "CN",
-            samantha_web: 1,
-            sys_region: "CN",
-            tea_uuid: context.webId,
-            "use-olympus-account": 1,
-            version_code: VERSION_CODE,
-            web_id: context.webId,
-            web_tab_id: util.uuid(),
-            ...(options.params || {})
-        },
-        headers: {
-            ...FAKE_HEADERS,
-            Cookie: generateCookie(token),
-            "X-Flow-Trace": `04-${util.uuid()}-${util.uuid().substring(0, 16)}-01`,
-            ...(options.headers || {}),
-        },
-        timeout: 15000,
-        validateStatus: () => true,
-        ..._.omit(options, "params", "headers"),
-    };
-
-    logger.info(`[Music Request] DeviceID: ${context.deviceId} | WebID: ${context.webId}`);
-    logRequest(requestConfig.method || method, requestConfig.url || uri, requestConfig.params, requestConfig.headers, requestConfig.data);
-
-    const response = await axios.request(requestConfig);
-    if (options.responseType === "stream") return response;
-    return checkResult(response);
-}
-
-function checkResult(result: AxiosResponse) {
-    if (!result.data) return null;
-    const { code, msg, data } = result.data;
-    if (!_.isFinite(code)) return result.data;
-    if (code === 0) return data;
-    throw new APIException(EX.API_REQUEST_FAILED, `[请求doubao失败]: ${msg || "未知错误"}`);
-}
-
-function tokenSplit(authorization: string) {
-    return authorization.replace("Bearer ", "").split(",");
-}
-
-function extractConversationId(raw: string) {
-    if (!raw) return "";
-    const match = raw.match(/\\?"conversation_id\\?":\\?"(\d+)\\?"/);
-    return match?.[1] || "";
+async function request(method: string, uri: string, context: AccountContext, options: any = {}) {
+    return doubaoRequest(method, uri, context, options, "Music Request");
 }
 
 function parseMaybeJson(value: any): any {
@@ -561,14 +429,6 @@ async function createMusicCompletionStream(
         created: result.created
     })}\n\ndata: [DONE]\n\n`);
     return stream;
-}
-
-async function getTokenLiveStatus(refreshToken: string) {
-    const context = normalizeAccount(refreshToken);
-    const result = await request("POST", "/passport/account/info/v2", context, {
-        params: { account_sdk_source: "web" }
-    });
-    return !!(result && (result as any).user_id);
 }
 
 export default {

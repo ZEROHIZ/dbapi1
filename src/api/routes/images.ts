@@ -1,6 +1,6 @@
 /**
  * @file images.ts
- * @description 图像生成路由，处理文生图、图生图及多图融合的同步与流式生成，包含池化模型存在性校验、即梦生图、OpenAI 代理中转、失败重试及全流程请求日志落盘。
+ * @description 图像生成路由，通过 route-executor 统一鉴权、账号池调度与日志落盘，处理文生图、图生图及多图融合生成与池化模型校验。
  */
 
 import _ from 'lodash';
@@ -18,6 +18,8 @@ import mediaTaskManager from '@/lib/media-task-manager.ts';
 import jimengImages from '@/jimeng/controllers/images.ts';
 import JimengModelManager from '@/lib/jimeng-model-manager.ts';
 import requestLogger from '@/lib/request-logger.ts';
+import logger from '@/lib/logger.ts';
+import { attachStreamLifecycle, executeWithAccountRetry, resolveRouteAuth } from '@/lib/route-executor.ts';
 
 // 将 size 解析并映射为标准比例
 function parseSizeToRatio(size?: string): string | undefined {
@@ -89,6 +91,8 @@ export default {
             const requestStartTime = Date.now();
             if (request.body?.model === "async-task-query") {
                 request.validate('headers.authorization', _.isString);
+                const queryAuth = resolveRouteAuth(request.headers.authorization || "");
+                if (!queryAuth.ok) return queryAuth.response;
                 const taskId = request.body.task_id || request.body.prompt;
                 if (!_.isString(taskId) || !taskId.trim()) {
                     return new Response({ 
@@ -137,20 +141,10 @@ export default {
                 .validate('headers.authorization', _.isString)
                 .validate('body.image', (v) => _.isUndefined(v) || _.isString(v) || (_.isArray(v) && v.every(_.isString))); // 参考图为可选字符串或字符串数组
 
-            // 2. 处理Token
-            const authHeader = request.headers.authorization || "";
-            let account: any;
-            let isPooled = false;
-
-            if (authHeader.includes("pooled") || authHeader.length < 20) {
-                isPooled = true;
-            } else {
-                const tokens = images.tokenSplit(authHeader);
-                account = _.sample(tokens) || "";
-                if (!account) {
-                    throw new Error('无效的Authorization Token');
-                }
-            }
+            // 2. 统一鉴权与 Token 解析
+            const auth = resolveRouteAuth(request.headers.authorization || "");
+            if (!auth.ok) return auth.response;
+            const { isPooled, account, matchedAccount } = auth;
 
             // 3. 解构参数：新增image字段
             const {
@@ -160,7 +154,6 @@ export default {
                 style,
                 stream,
                 image: referenceImage,
-                n, // Added
                 size, // Added
                 response_format, // Added
                 auto_delete // Added
@@ -172,25 +165,6 @@ export default {
                 const mapped = AccountManager.getMappedModel(account.id, model);
                 if (mapped && /^[a-z0-9]{24,}$/.test(mapped)) {
                     assistantId = mapped;
-                }
-            }
-
-            // 5. 组装参数：传递参考图 (This block is now partially redundant due to direct passing in createImageCompletion calls)
-            const imageParams = {
-                model,
-                prompt,
-                ratio: size || ratio || "1:1", // Prioritize size, then ratio, then default
-                style: style || "auto", // Prioritize style, then default
-                referenceImage,
-                n,
-                response_format
-            };
-
-            let matchedAccount: any = null;
-            if (!isPooled && typeof account === 'string') {
-                matchedAccount = AccountManager.getAccountByToken(account);
-                if (matchedAccount) {
-                    account = matchedAccount;
                 }
             }
 
@@ -326,34 +300,29 @@ export default {
                 }
             }
 
-            const maxRetries = 3;
-            let attempt = 0;
-            let lastError: any;
-            let streamLogged = false;
-
-            while (attempt < maxRetries) {
-                attempt++;
-                try {
-                    if (isPooled) {
-                        account = await AccountManager.acquireToken('image', model);
-                    } else if (matchedAccount) {
-                        AccountManager.lockAccount(matchedAccount, 'image');
-                    }
-                    if (account && account.type === 'openai') {
-                        const result = await openaiProxy.proxyImage(request.body, account);
-                        if (isPooled) AccountManager.releaseToken(account.token);
-                        else if (matchedAccount) AccountManager.releaseToken(matchedAccount.token);
+            return executeWithAccountRetry({
+                requestType: 'image',
+                routeModel: model,
+                isPooled,
+                initialAccount: account,
+                matchedAccount,
+                action: 'generate_image',
+                logModel: model || 'doubao-image',
+                requestData: { model, prompt, ratio: size || ratio, style, referenceImage },
+                requestStartTime,
+                defaultErrorMessage: '图片生成失败',
+                run: async ({ account: activeAcc, releaseAccount, markStreamLogged }) => {
+                    if (activeAcc && activeAcc.type === 'openai') {
+                        const result = await openaiProxy.proxyImage(request.body, activeAcc);
+                        releaseAccount();
 
                         const duration = Number(((Date.now() - requestStartTime) / 1000).toFixed(2));
-                        const targetAcc = account || matchedAccount;
-                        const accountId = targetAcc?.id;
-                        const tokenSummary = targetAcc ? AccountManager.getAccountDisplayName(targetAcc.id) : 'OpenAI 渠道';
-
+                        const targetAcc = activeAcc || matchedAccount;
                         requestLogger.addLog({
                             action: 'generate_image',
                             model: model || 'openai',
-                            tokenSummary,
-                            accountId,
+                            tokenSummary: targetAcc ? AccountManager.getAccountDisplayName(targetAcc.id) : 'OpenAI 渠道',
+                            accountId: targetAcc?.id,
                             status: 'completed',
                             progress: '100%',
                             statusCode: 200,
@@ -374,44 +343,22 @@ export default {
                             ratio: size || ratio, // 不设默认值，由 controller 根据参考图尺寸决定
                             style: style || "auto",
                             referenceImage
-                        }, account, assistantId, 0, autoDelete);
-                        const token = isPooled ? account.token : matchedAccount?.token;
-                        let released = false;
-                        let logged = false;
+                        }, activeAcc, assistantId, 0, autoDelete);
 
-                        const handleFinish = (status: "completed" | "failed") => {
-                            if (!logged) {
-                                logged = true;
-                                streamLogged = true;
-                                const duration = Number(((Date.now() - startTime) / 1000).toFixed(2));
-                                const targetAcc = account || matchedAccount;
-                                const accountId = targetAcc?.id;
-                                const tokenSummary = targetAcc ? AccountManager.getAccountDisplayName(targetAcc.id) : '匿名 Token';
-
-                                requestLogger.addLog({
-                                    action: 'generate_image',
-                                    model: model || 'doubao-image',
-                                    tokenSummary,
-                                    accountId,
-                                    status,
-                                    progress: '100%',
-                                    statusCode: status === 'completed' ? 200 : 500,
-                                    summary: status === 'completed' ? '图片流式生成完成' : '图片流式生成失败',
-                                    duration,
-                                    requestData: { model, prompt, ratio: size || ratio, style, referenceImage },
-                                    responseData: status === 'completed' ? '[流式图片响应]' : '[流式图片生成异常]'
-                                }).catch(() => {});
-                            }
-
-                            if (!released && token) {
-                                released = true;
-                                AccountManager.releaseToken(token);
-                            }
-                        };
-
-                        s.on('end', () => handleFinish('completed'));
-                        s.on('error', () => handleFinish('failed'));
-                        s.on('close', () => handleFinish('completed'));
+                        attachStreamLifecycle({
+                            stream: s,
+                            tokenToRelease: isPooled ? activeAcc?.token : matchedAccount?.token,
+                            action: 'generate_image',
+                            model: model || 'doubao-image',
+                            account: activeAcc,
+                            matchedAccount,
+                            startTime,
+                            requestData: { model, prompt, ratio: size || ratio, style, referenceImage },
+                            completedSummary: '图片流式生成完成',
+                            failedSummary: '图片流式生成失败',
+                            getResponseData: (status) => status === 'completed' ? '[流式图片响应]' : '[流式图片生成异常]',
+                            onLogged: markStreamLogged,
+                        });
 
                         return new Response(s, {
                             type: "text/event-stream",
@@ -421,147 +368,77 @@ export default {
                                 "X-Accel-Buffering": "no"
                             }
                         });
-                    } else {
-                        const result = await images.createImageCompletion({
-                            model,
-                            prompt,
-                            ratio: size || ratio, // 不设默认值，由 controller 根据参考图尺寸决定
-                            style: style || "auto",
-                            referenceImage
-                        }, account, assistantId, 0, autoDelete);
-                        if (isPooled) AccountManager.releaseToken(account.token);
-                        else if (matchedAccount) AccountManager.releaseToken(matchedAccount.token);
+                    }
 
-                        if (isOpenDoubao) {
-                            // 格式化输出为 OpenAI 标准格式
-                            const imageUrls = result.choices?.[0]?.message?.images || [];
-                            const data = [];
-                            if (opendoubaoFormat === 'b64_json') {
-                                for (const url of imageUrls) {
-                                    try {
-                                        const b64 = await getUrlAsBase64(url);
-                                        data.push({ b64_json: b64 });
-                                    } catch (err: any) {
-                                        const l = require('@/lib/logger.ts').default;
-                                        l.error(`[API] 转换图片为 Base64 失败: ${err.message}`);
-                                        data.push({ url }); // 转换失败则回退为 url
-                                    }
-                                }
-                            } else {
-                                for (const url of imageUrls) {
-                                    data.push({ url });
+                    const result = await images.createImageCompletion({
+                        model,
+                        prompt,
+                        ratio: size || ratio, // 不设默认值，由 controller 根据参考图尺寸决定
+                        style: style || "auto",
+                        referenceImage
+                    }, activeAcc, assistantId, 0, autoDelete);
+                    releaseAccount();
+
+                    if (isOpenDoubao) {
+                        // 格式化输出为 OpenAI 标准格式
+                        const imageUrls = result.choices?.[0]?.message?.images || [];
+                        const data = [];
+                        if (opendoubaoFormat === 'b64_json') {
+                            for (const url of imageUrls) {
+                                try {
+                                    const b64 = await getUrlAsBase64(url);
+                                    data.push({ b64_json: b64 });
+                                } catch (err: any) {
+                                    logger.error(`[API] 转换图片为 Base64 失败: ${err.message}`);
+                                    data.push({ url }); // 转换失败则回退为 url
                                 }
                             }
-                            const resObj = {
-                                created: result.created || Math.floor(Date.now() / 1000),
-                                data: data
-                            };
-
-                            const targetAcc = account || matchedAccount;
-                            const accountId = targetAcc?.id;
-                            const tokenSummary = targetAcc ? AccountManager.getAccountDisplayName(targetAcc.id) : '匿名 Token';
-                            requestLogger.addLog({
-                                action: 'generate_image',
-                                model: originalModel || model || 'opendoubao',
-                                tokenSummary,
-                                accountId,
-                                status: 'completed',
-                                progress: '100%',
-                                statusCode: 200,
-                                summary: 'OpenDoubao 图片结果已返回',
-                                duration: Number(((Date.now() - requestStartTime) / 1000).toFixed(2)),
-                                requestData: { model: originalModel, prompt, ratio: size || ratio, response_format },
-                                responseData: resObj
-                            }).catch(() => {});
-
-                            return resObj;
+                        } else {
+                            for (const url of imageUrls) {
+                                data.push({ url });
+                            }
                         }
+                        const resObj = {
+                            created: result.created || Math.floor(Date.now() / 1000),
+                            data: data
+                        };
 
-                        const targetAcc = account || matchedAccount;
-                        const accountId = targetAcc?.id;
-                        const tokenSummary = targetAcc ? AccountManager.getAccountDisplayName(targetAcc.id) : '匿名 Token';
-
+                        const targetAcc = activeAcc || matchedAccount;
                         requestLogger.addLog({
                             action: 'generate_image',
-                            model: model || 'doubao-image',
-                            tokenSummary,
-                            accountId,
+                            model: originalModel || model || 'opendoubao',
+                            tokenSummary: targetAcc ? AccountManager.getAccountDisplayName(targetAcc.id) : '匿名 Token',
+                            accountId: targetAcc?.id,
                             status: 'completed',
                             progress: '100%',
                             statusCode: 200,
-                            summary: '图片结果已返回',
+                            summary: 'OpenDoubao 图片结果已返回',
                             duration: Number(((Date.now() - requestStartTime) / 1000).toFixed(2)),
-                            requestData: { model, prompt, ratio: size || ratio, style, referenceImage },
-                            responseData: result
+                            requestData: { model: originalModel, prompt, ratio: size || ratio, response_format },
+                            responseData: resObj
                         }).catch(() => {});
 
-                        return result;
-                    }
-                } catch (err: any) {
-                    lastError = err;
-                    let policyAction = 'error';
-                    const statusCode = err.errcode || err.status || err.statusCode || err.response?.status;
-                    
-                    if (isPooled && account) {
-                        if (statusCode) {
-                            policyAction = AccountManager.applyResponsePolicy(account.id, statusCode);
-                        }
-                        AccountManager.releaseToken(account.token);
-                    } else if (matchedAccount) {
-                        AccountManager.releaseToken(matchedAccount.token);
+                        return resObj;
                     }
 
-                    if (err.message && err.message.includes('RETRY_GENERATION_EMPTY')) {
-                        policyAction = 'retry';
-                    }
+                    const targetAcc = activeAcc || matchedAccount;
+                    requestLogger.addLog({
+                        action: 'generate_image',
+                        model: model || 'doubao-image',
+                        tokenSummary: targetAcc ? AccountManager.getAccountDisplayName(targetAcc.id) : '匿名 Token',
+                        accountId: targetAcc?.id,
+                        status: 'completed',
+                        progress: '100%',
+                        statusCode: 200,
+                        summary: '图片结果已返回',
+                        duration: Number(((Date.now() - requestStartTime) / 1000).toFixed(2)),
+                        requestData: { model, prompt, ratio: size || ratio, style, referenceImage },
+                        responseData: result
+                    }).catch(() => {});
 
-                    if (err.message && (err.message.includes('RETRY_GENERATION_LIMIT') || err.message.includes('生成次数已经达到上限'))) {
-                        policyAction = 'retry';
-                        const targetAccount = isPooled ? account : matchedAccount;
-                        if (targetAccount) {
-                            targetAccount.usageImage = targetAccount.limitImage > 0 ? targetAccount.limitImage : 99999;
-                            await AccountManager.saveAccounts();
-                            const l = require('@/lib/logger.ts').default;
-                            l.warn(`[API] 账号 [${targetAccount.name}] 达到图片生成次数上限，已更新用量并保存`);
-                        }
-                    }
-
-                    if (policyAction === 'retry' && attempt < maxRetries) {
-                        const l = require('@/lib/logger.ts').default;
-                        l.warn(`[API] 策略触发重图试 (第 ${attempt}/${maxRetries} 次): ${statusCode || err.message}`);
-                        continue;
-                    }
-                    break;
-                }
-            }
-
-            const duration = Number(((Date.now() - requestStartTime) / 1000).toFixed(2));
-            const targetAcc = account || matchedAccount;
-            const accountId = targetAcc?.id;
-            const tokenSummary = targetAcc ? AccountManager.getAccountDisplayName(targetAcc.id) : (isPooled ? '账号池' : '匿名 Token');
-            const statusCode = lastError?.httpStatusCode || lastError?.errcode || lastError?.status || lastError?.statusCode || 500;
-            const errorMsg = lastError?.message || '图片生成失败';
-
-            if (!streamLogged) {
-                requestLogger.addLog({
-                    action: 'generate_image',
-                    model: model || 'doubao-image',
-                    tokenSummary,
-                    accountId,
-                    status: 'failed',
-                    progress: '100%',
-                    statusCode: typeof statusCode === 'number' && statusCode >= 100 && statusCode < 600 ? statusCode : 500,
-                    summary: errorMsg,
-                    duration,
-                    requestData: { model, prompt, ratio: size || ratio, style, referenceImage },
-                    responseData: { error: errorMsg, stack: lastError?.stack }
-                }).catch(() => {});
-            }
-
-            if (lastError instanceof APIException) {
-                return new Response(new FailureBody(lastError), { statusCode: lastError.httpStatusCode });
-            }
-            throw lastError;
+                    return result;
+                },
+            });
         },
         '/compositions': async (request: Request) => {
             const compStartTime = Date.now();
@@ -570,20 +447,11 @@ export default {
                 .validate('body.prompt', _.isString)
                 .validate('body.images', _.isArray)
                 .validate('headers.authorization', _.isString);
-                
-            const authHeader = request.headers.authorization || "";
-            let account: any;
-            let isPooled = false;
 
-            if (authHeader.includes("pooled") || authHeader.length < 20) {
-                isPooled = true;
-            } else {
-                const tokens = images.tokenSplit(authHeader);
-                account = _.sample(tokens) || "";
-                if (!account) {
-                    throw new Error('无效的Authorization Token');
-                }
-            }
+            const auth = resolveRouteAuth(request.headers.authorization || "");
+            if (!auth.ok) return auth.response;
+            const { isPooled, matchedAccount } = auth;
+            let account = auth.account;
 
             const {
                 model,
@@ -596,14 +464,6 @@ export default {
                 intelligentRatio = false,
                 response_format = "url"
             } = request.body;
-
-            let matchedAccount: any = null;
-            if (!isPooled && typeof account === 'string') {
-                matchedAccount = AccountManager.getAccountByToken(account);
-                if (matchedAccount) {
-                    account = matchedAccount;
-                }
-            }
 
             if (isPooled) {
                 account = await AccountManager.acquireToken('jimeng', model);

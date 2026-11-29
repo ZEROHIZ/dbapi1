@@ -1,6 +1,6 @@
 /**
  * @file account-manager.ts
- * @description 账号池与渠道管理器，负责账号的状态锁定/释放、队列调度、模型映射解析、额度控制及统一用量统计（采用统一的后扣费机制）。
+ * @description 账号池与渠道管理器，负责账号的状态锁定/释放、队列调度、模型映射解析、额度控制、配置持久化（含合并写盘）及统一用量统计。
  */
 
 import fs from "fs-extra";
@@ -12,7 +12,9 @@ import axios from "axios";
 import { EventEmitter } from "events";
 import ResponsePolicyManager, { PolicyAction } from "./response-policy.ts";
 import ModelManager from "./model-manager.ts";
+import JimengModelManager from "./jimeng-model-manager.ts";
 import APIException from './exceptions/APIException.ts';
+import { generateApiKey, parseKeyList } from "@/lib/auth.ts";
 
 
 const DATA_DIR = path.join(process.cwd(), "data");
@@ -139,10 +141,22 @@ export interface Account {
 }
 
 
+export interface ApiKeyItem {
+  id: string;
+  name: string;
+  key: string;
+  enabled: boolean;
+  createdAt: number;
+}
+
 export interface Settings {
   cooldownTime: number; // ms
   defaultModel: string;
   opendoubaoModel?: string; // opendoubao 兼容模式内部实际调用的生图模型
+  apiKeys?: string; // 允许调用 /v1/* 的 API Key 列表（逗号或换行分隔，兼容旧版）
+  apiKeyItems?: ApiKeyItem[]; // 结构化 API Key 管理列表
+  allowDirectSession?: boolean; // 是否允许客户端直传豆包 sessionid
+  adminPassword?: string; // 管理后台密码（持久化覆盖）
   enableHealthCheck?: boolean;
   videoTimeout?: number;
   musicTimeout?: number;
@@ -252,6 +266,10 @@ class AccountManager extends EventEmitter {
   private settings: Settings = {
     cooldownTime: 10000,
     defaultModel: "doubao-lite-4k",
+    apiKeys: "",
+    apiKeyItems: [],
+    allowDirectSession: true,
+    adminPassword: "",
     videoTimeout: 180000,
     musicTimeout: 180000,
     imageGenerationDelayMs: 3000,
@@ -262,6 +280,7 @@ class AccountManager extends EventEmitter {
   };
 
   private saveQueue: Promise<void> = Promise.resolve();
+  private saveScheduled: Promise<void> | null = null;
 
   // 队列中需要记录请求类型
   private queue: Array<{ 
@@ -423,50 +442,59 @@ class AccountManager extends EventEmitter {
   }
 
   public saveAccounts(): Promise<void> {
-    // 仅保存必要字段，清理旧字段
-    const toSave = this.accounts.map(a => ({
-      id: a.id, token: a.token, name: a.name, enabled: a.enabled,
-      type: a.type, weight: a.weight,
-      baseUrl: a.baseUrl, apiKey: a.apiKey, capability: a.capability, modelName: a.modelName,
-      models: a.models, modelMapping: a.modelMapping, mergePolicy: a.mergePolicy || "merge",
-      remark: a.remark,
-      deviceId: a.deviceId, webId: a.webId, userId: a.userId,
-      targetUrl: a.targetUrl,
-      enableProbe: a.enableProbe,
-      authMode: a.authMode || "sessionid_only",
-      browserProfileId: a.browserProfileId,
-      browserUserDataDir: a.browserUserDataDir,
-      browserExecutablePath: a.browserExecutablePath,
-      browserType: a.browserType,
-      browserFingerprint: a.browserFingerprint,
-      browserFingerprintSeed: a.browserFingerprintSeed,
-      browserCookies: normalizeBrowserCookies(a.browserCookies),
-      browserStorageState: normalizeBrowserStorageState(a.browserStorageState),
-      lastBrowserOpenAt: a.lastBrowserOpenAt,
-      lastSyncAt: a.lastSyncAt,
-      lastProbeAt: a.lastProbeAt,
-      lastProbeResult: a.lastProbeResult,
-      lastProbeError: a.lastProbeError,
-      lastLoginDetectedAt: a.lastLoginDetectedAt,
-      sessionIdSource: a.sessionIdSource,
-      limitChat: a.limitChat, limitImage: a.limitImage, limitVideo: a.limitVideo, limitMusic: a.limitMusic,
-      usageChat: a.usageChat, usageImage: a.usageImage, usageVideo: a.usageVideo, usageMusic: a.usageMusic,
-      totalUsage: a.totalUsage,
-      totalPromptTokens: a.totalPromptTokens,
-      totalCompletionTokens: a.totalCompletionTokens,
-      cooldownUntil: a.cooldownUntil,
-      cooldownReason: a.cooldownReason
-    }));
+    if (this.saveScheduled) {
+      return this.saveScheduled;
+    }
 
-    this.saveQueue = this.saveQueue.then(async () => {
-      try {
-        await fs.writeJson(ACCOUNTS_FILE, { accounts: toSave }, { spaces: 2 });
-      } catch (e) {
-        logger.error("保存账号文件失败:", e);
-      }
+    this.saveScheduled = new Promise<void>((resolve) => {
+      setImmediate(() => {
+        this.saveScheduled = null;
+        // 仅保存必要字段，清理旧字段（不包含运行时的 status/lastUsed）
+        const toSave = this.accounts.map(a => ({
+          id: a.id, token: a.token, name: a.name, enabled: a.enabled,
+          type: a.type, weight: a.weight,
+          baseUrl: a.baseUrl, apiKey: a.apiKey, capability: a.capability, modelName: a.modelName,
+          models: a.models, modelMapping: a.modelMapping, mergePolicy: a.mergePolicy || "merge",
+          remark: a.remark,
+          deviceId: a.deviceId, webId: a.webId, userId: a.userId,
+          targetUrl: a.targetUrl,
+          enableProbe: a.enableProbe,
+          authMode: a.authMode || "sessionid_only",
+          browserProfileId: a.browserProfileId,
+          browserUserDataDir: a.browserUserDataDir,
+          browserExecutablePath: a.browserExecutablePath,
+          browserType: a.browserType,
+          browserFingerprint: a.browserFingerprint,
+          browserFingerprintSeed: a.browserFingerprintSeed,
+          browserCookies: normalizeBrowserCookies(a.browserCookies),
+          browserStorageState: normalizeBrowserStorageState(a.browserStorageState),
+          lastBrowserOpenAt: a.lastBrowserOpenAt,
+          lastSyncAt: a.lastSyncAt,
+          lastProbeAt: a.lastProbeAt,
+          lastProbeResult: a.lastProbeResult,
+          lastProbeError: a.lastProbeError,
+          lastLoginDetectedAt: a.lastLoginDetectedAt,
+          sessionIdSource: a.sessionIdSource,
+          limitChat: a.limitChat, limitImage: a.limitImage, limitVideo: a.limitVideo, limitMusic: a.limitMusic,
+          usageChat: a.usageChat, usageImage: a.usageImage, usageVideo: a.usageVideo, usageMusic: a.usageMusic,
+          totalUsage: a.totalUsage,
+          totalPromptTokens: a.totalPromptTokens,
+          totalCompletionTokens: a.totalCompletionTokens,
+          cooldownUntil: a.cooldownUntil,
+          cooldownReason: a.cooldownReason
+        }));
+
+        this.saveQueue = this.saveQueue.then(async () => {
+          try {
+            await fs.writeJson(ACCOUNTS_FILE, { accounts: toSave }, { spaces: 2 });
+          } catch (e) {
+            logger.error("保存账号文件失败:", e);
+          }
+        }).then(resolve, resolve);
+      });
     });
 
-    return this.saveQueue;
+    return this.saveScheduled;
   }
 
   private async loadSettings() {
@@ -483,6 +511,30 @@ class AccountManager extends EventEmitter {
         delete loaded.enableKeepAlive;
         delete loaded.keepAliveIntervalMinutes;
         this.settings = { ...this.settings, ...loaded };
+        const rawItems = Array.isArray(this.settings.apiKeyItems) ? this.settings.apiKeyItems : [];
+        const normalizedItems: ApiKeyItem[] = rawItems
+          .filter((item: any) => item && typeof item.key === "string" && item.key.trim().length > 0)
+          .map((item: any, idx: number) => ({
+            id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : util.uuid(),
+            name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : `API Key ${idx + 1}`,
+            key: item.key.trim(),
+            enabled: item.enabled !== false,
+            createdAt: typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : Date.now(),
+          }));
+
+        if (normalizedItems.length === 0 && this.settings.apiKeys) {
+          const legacyKeys = parseKeyList(this.settings.apiKeys);
+          legacyKeys.forEach((key, idx) => {
+            normalizedItems.push({
+              id: util.uuid(),
+              name: `Legacy Key ${idx + 1}`,
+              key,
+              enabled: true,
+              createdAt: Date.now(),
+            });
+          });
+        }
+        this.settings.apiKeyItems = normalizedItems;
       }
     } catch (e) {
       logger.error("加载设置失败:", e);
@@ -490,14 +542,27 @@ class AccountManager extends EventEmitter {
   }
 
   public async saveSettings(newSettings: Partial<Settings>) {
-    this.settings = { ...this.settings, ...newSettings };
+    const previousPassword = this.settings.adminPassword || "";
+    const previousApiKeyItems = Array.isArray(this.settings.apiKeyItems) ? this.settings.apiKeyItems : [];
+    const incomingPassword = typeof newSettings.adminPassword === "string" ? newSettings.adminPassword.trim() : "";
+    this.settings = {
+      ...this.settings,
+      ...newSettings,
+      apiKeyItems: newSettings.apiKeyItems !== undefined ? newSettings.apiKeyItems : previousApiKeyItems,
+      adminPassword: incomingPassword || previousPassword,
+    };
     try {
       const settingsToSave: Settings = {
         cooldownTime: this.settings.cooldownTime,
         defaultModel: this.settings.defaultModel,
         opendoubaoModel: this.settings.opendoubaoModel,
+        apiKeys: this.settings.apiKeys,
+        apiKeyItems: this.settings.apiKeyItems || [],
+        allowDirectSession: this.settings.allowDirectSession !== false,
+        adminPassword: this.settings.adminPassword,
         enableHealthCheck: this.settings.enableHealthCheck,
         videoTimeout: this.settings.videoTimeout,
+        musicTimeout: this.settings.musicTimeout,
         imageGenerationDelayMs: this.settings.imageGenerationDelayMs,
         browserExecutablePath: this.settings.browserExecutablePath,
         browserProbeIntervalMinutes: this.settings.browserProbeIntervalMinutes,
@@ -674,9 +739,7 @@ class AccountManager extends EventEmitter {
     const oldStatus = account.status;
     account.status = AccountStatus.BUSY;
     account.lastUsed = Date.now();
-    // 所有类型的请求统一采用“后扣费”机制，在任务/请求成功完成后由 updateAccountUsage 统一扣减及记录用量，此处不做预扣费
-    
-    this.saveAccounts(); 
+    // 所有类型的请求统一采用“后扣费”机制，在任务/请求成功完成后由 updateAccountUsage 统一扣减及记录用量，此处不做预扣费与无效写盘
     logger.info(`[STATUS_CHANGE] [AccountManager] 账号 [${account.name}] (ID: ${account.id}, Token: ${this.maskValue(account.token)}) 【明确进入繁忙 (BUSY) 状态】, 旧状态: ${oldStatus}, 新状态: ${account.status} (请求类型: ${type})`);
   }
 
@@ -732,11 +795,6 @@ class AccountManager extends EventEmitter {
   }
 
   public getAccountsData() {
-      // DEBUG LOG
-      this.accounts.filter(a => !this.isBrowserManagedAccount(a)).forEach(a => {
-          logger.info(`[DEBUG] getAccountsData 被调用 - 账号: ${a.name}, id: ${a.id}, status: ${a.status}`);
-      });
-      
       // 为前端补充剩余额度
       return this.accounts
       .filter(a => !this.isBrowserManagedAccount(a))
@@ -796,6 +854,68 @@ class AccountManager extends EventEmitter {
   
   public getSettings() {
     return this.settings;
+  }
+
+  public getApiKeyItems(): ApiKeyItem[] {
+    return Array.isArray(this.settings.apiKeyItems) ? this.settings.apiKeyItems : [];
+  }
+
+  public getActiveApiKeys(): string[] {
+    const itemKeys = this.getApiKeyItems()
+      .filter((item) => item.enabled !== false && item.key && item.key.trim().length > 0)
+      .map((item) => item.key.trim());
+    const legacyKeys = parseKeyList(this.settings.apiKeys);
+    return [...new Set([...itemKeys, ...legacyKeys])];
+  }
+
+  public async createApiKey(name?: string): Promise<ApiKeyItem> {
+    const current = [...this.getApiKeyItems()];
+    const item: ApiKeyItem = {
+      id: util.uuid(),
+      name: (name || "").trim() || `API Key ${current.length + 1}`,
+      key: generateApiKey("sk-"),
+      enabled: true,
+      createdAt: Date.now(),
+    };
+    current.push(item);
+    await this.saveSettings({ apiKeyItems: current });
+    return item;
+  }
+
+  public async updateApiKey(
+    id: string,
+    updates: { name?: string; enabled?: boolean; regenerate?: boolean }
+  ): Promise<ApiKeyItem | null> {
+    const current = [...this.getApiKeyItems()];
+    const idx = current.findIndex((item) => item.id === id);
+    if (idx === -1) return null;
+
+    const existing = current[idx];
+    const updated: ApiKeyItem = {
+      ...existing,
+      name: typeof updates.name === "string" && updates.name.trim() ? updates.name.trim() : existing.name,
+      enabled: typeof updates.enabled === "boolean" ? updates.enabled : existing.enabled,
+      key: updates.regenerate === true ? generateApiKey("sk-") : existing.key,
+    };
+    current[idx] = updated;
+    await this.saveSettings({ apiKeyItems: current });
+    return updated;
+  }
+
+  public async deleteApiKey(id: string): Promise<boolean> {
+    const current = this.getApiKeyItems();
+    const filtered = current.filter((item) => item.id !== id);
+    if (filtered.length === current.length) return false;
+    // 若与旧版字符串存在重叠，同步清理避免删不干净
+    const removed = current.find((item) => item.id === id);
+    let nextLegacyKeys = this.settings.apiKeys;
+    if (removed && this.settings.apiKeys) {
+      nextLegacyKeys = parseKeyList(this.settings.apiKeys)
+        .filter((k) => k !== removed.key)
+        .join(", ");
+    }
+    await this.saveSettings({ apiKeyItems: filtered, apiKeys: nextLegacyKeys });
+    return true;
   }
 
   public getAccountByIdOrToken(idOrToken: string): Account | undefined {
@@ -1027,7 +1147,6 @@ class AccountManager extends EventEmitter {
       
       const { mergePolicy, ...rest } = updates;
       this.accounts[index] = { ...this.accounts[index], ...rest, mergePolicy: mergePolicy || this.accounts[index].mergePolicy || "merge" };
-      logger.info(`[DEBUG] updateAccount 已执行，账号对象被重新克隆! id: ${id}, 新状态: ${this.accounts[index].status}`);
       if (!wasEnabled && updates.enabled) this.processQueue();
       if (updates.models) await this.syncModels(updates.models, this.accounts[index].name, mergePolicy);
       await this.saveAccounts();
@@ -1364,15 +1483,10 @@ class AccountManager extends EventEmitter {
 
   private isJimengModel(modelId?: string): boolean {
     if (!modelId) return false;
-    try {
-      const JimengModelManager = require("./jimeng-model-manager.ts").default;
-      return JimengModelManager.getEnabledModels().some((m: any) => m.id === modelId) ||
-             modelId.startsWith('jimeng-') ||
-             modelId === 'nanobanana' ||
-             modelId === 'nanobananapro';
-    } catch (e) {
-      return modelId.startsWith('jimeng-') || modelId === 'nanobanana' || modelId === 'nanobananapro';
-    }
+    return JimengModelManager.getEnabledModels().some((m: any) => m.id === modelId) ||
+           modelId.startsWith('jimeng-') ||
+           modelId === 'nanobanana' ||
+           modelId === 'nanobananapro';
   }
 
   private getBrowserProbeAccounts() {

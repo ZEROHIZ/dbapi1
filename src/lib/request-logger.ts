@@ -7,6 +7,7 @@ import fs from "fs-extra";
 import path from "path";
 import util from "@/lib/util.ts";
 import logger from "@/lib/logger.ts";
+import AccountManager from "@/lib/account-manager.ts";
 import { format as dateFormat } from "date-fns";
 
 const DATA_DIR = path.join(process.cwd(), "data");
@@ -195,7 +196,6 @@ class RequestLoggerManager {
         const startIndex = (page - 1) * pageSize;
 
         // 动态读取最新的账号备注/名称，确保改了备注后历史日志同步展示最新的备注
-        const AccountManager = require('@/lib/account-manager.ts').default;
         const items = result.slice(startIndex, startIndex + pageSize).map(item => {
             const dynamicSummary = item.accountId ? AccountManager.getAccountDisplayName(item.accountId) : item.tokenSummary;
             return {
@@ -219,7 +219,6 @@ class RequestLoggerManager {
     public getLogById(id: number): RequestLogEntry | null {
         const item = this.logs.find(l => l.id === id);
         if (!item) return null;
-        const AccountManager = require('@/lib/account-manager.ts').default;
         const dynamicSummary = item.accountId ? AccountManager.getAccountDisplayName(item.accountId) : item.tokenSummary;
         return {
             ...item,
