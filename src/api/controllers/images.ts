@@ -1,6 +1,6 @@
 /**
  * 图像生成控制器 (Image Generation Controller)
- * 核心职责：处理豆包图片生成/图生图/参考图上传/流式解析及未出图快速阻断。
+ * 核心职责：基于豆包新版 /chat/completion + chat_ability(ability_type:3) 协议处理文生图/图生图、参考图上传、严格模型白名单校验、新版 SSE 流式解析及上游真实模型追踪。
  */
 import {PassThrough} from "stream";
 import crypto from "crypto";
@@ -24,8 +24,44 @@ const MODEL_NAME = "doubao";
 const DEFAULT_ASSISTANT_ID = "497858";
 // 版本号
 const VERSION_CODE = "20800";
-// PC版本（对齐网页端）
-const PC_VERSION = "2.44.0";
+// PC版本（对齐新版网页端）
+const PC_VERSION = "3.47.4";
+
+const SUPPORTED_DOUBAO_IMAGE_MODELS: Record<string, string> = {
+    "doubao-image": "Seedream 5.5",
+    "doubao image": "Seedream 5.5",
+    "seedream 4.0": "Seedream 4.0",
+    "seedream4.0": "Seedream 4.0",
+    "seedream 4.2": "Seedream 4.2",
+    "seedream4.2": "Seedream 4.2",
+    "seedream 4.5": "Seedream 4.5",
+    "seedream4.5": "Seedream 4.5",
+    "seedream 5.0": "Seedream 5.0",
+    "seedream5.0": "Seedream 5.0",
+    "seedream 5.0 lite": "Seedream 5.0 Lite",
+    "seedream5.0 lite": "Seedream 5.0 Lite",
+    "seedream 5.5": "Seedream 5.5",
+    "seedream5.5": "Seedream 5.5",
+};
+
+/**
+ * 严格校验并映射豆包生图模型名，未命中白名单直接抛出异常，避免上游静默回退
+ */
+export function mapImageModelName(model?: string, accountId?: string): string {
+    if (!model || !model.trim()) {
+        throw new APIException(EX.API_REQUEST_FAILED, "model parameter is required");
+    }
+    const mapped = AccountManager.getMappedModel(accountId || "", model) || model;
+    const normalized = mapped.trim().toLowerCase().replace(/[-_]+/g, " ").replace(/\s+/g, " ");
+    const resolved = SUPPORTED_DOUBAO_IMAGE_MODELS[mapped.trim().toLowerCase()] || SUPPORTED_DOUBAO_IMAGE_MODELS[normalized];
+    if (resolved) {
+        return resolved;
+    }
+    throw new APIException(
+        EX.API_REQUEST_FAILED,
+        `Unsupported Doubao image model: ${model}${mapped !== model ? ` (mapped to: ${mapped})` : ""}. Supported models: doubao-image, Seedream 4.0, Seedream 4.2, Seedream 4.5, Seedream 5.0, Seedream 5.0 Lite, Seedream 5.5`
+    );
+}
 
 // 定义账号上下文接口，用于传递指纹信息
 interface AccountContext {
@@ -142,7 +178,10 @@ async function request(method: string, uri: string, context: AccountContext, opt
             aid: DEFAULT_ASSISTANT_ID,
             device_id: context.deviceId,
             device_platform: "web",
+            doubao_device_platform: "web",
+            doubao_pc_version: PC_VERSION,
             language: "zh",
+            os: "windows",
             pc_version: PC_VERSION,
             pkg_type: "release_version",
             real_aid: DEFAULT_ASSISTANT_ID,
@@ -150,9 +189,11 @@ async function request(method: string, uri: string, context: AccountContext, opt
             samantha_web: 1,
             sys_region: "CN",
             tea_uuid: context.webId,
+            tz_name: "Asia/Shanghai",
             "use-olympus-account": 1,
             version_code: VERSION_CODE,
             web_id: context.webId,
+            web_platform: "browser",
             web_tab_id: util.uuid(),
             ...(options.params || {})
         },
@@ -293,13 +334,21 @@ function extractConversationId(raw: string) {
     return match?.[1] || "";
 }
 
-function extractImageUrlsFromCreations(payload: any, emittedImageKeys: Set<string>) {
+function extractImageUrlsFromCreations(
+    payload: any,
+    emittedImageKeys: Set<string>,
+    onMeta?: (meta: { placeholderModel?: string }) => void
+) {
     const imageUrls: string[] = [];
     if (!payload || !Array.isArray(payload.creations)) {
         return imageUrls;
     }
     payload.creations.forEach((creation: any) => {
         const img = creation?.image || {};
+        const placeholderModel = img?.placeholder?.description;
+        if (placeholderModel && onMeta) {
+            onMeta({ placeholderModel: String(placeholderModel) });
+        }
         const key = img?.key as string | undefined;
         // 优先使用 image_ori_raw (原图无水印)，依次降级
         const finalUrl = img?.image_ori_raw?.url || img?.image_ori?.url || img?.image_preview?.url || img?.image_thumb?.url;
@@ -311,8 +360,259 @@ function extractImageUrlsFromCreations(payload: any, emittedImageKeys: Set<strin
     return imageUrls;
 }
 
+interface UploadedImageAttachment {
+    key: string;
+    name: string;
+    identifier: string;
+    width: number;
+    height: number;
+}
+
+async function prepareImageRequestPayload(
+    imageParams: {
+        model: string;
+        prompt: string;
+        ratio?: string;
+        style: string;
+        referenceImage?: string | string[];
+        genModel?: string;
+    },
+    account: any,
+    context: AccountContext
+) {
+    let { prompt, ratio, style, referenceImage, model, genModel } = imageParams;
+    const resolvedModel = mapImageModelName(genModel || model, (account as any)?.id);
+
+    const uploadedAttachments: UploadedImageAttachment[] = [];
+    if (referenceImage) {
+        const refImages = Array.isArray(referenceImage) ? referenceImage : [referenceImage];
+        try {
+            const uploadResults = await Promise.all(
+                refImages.map(img => uploadFile(img, context))
+            );
+            for (const refImage of uploadResults) {
+                if (refImage && refImage.file_url?.url) {
+                    uploadedAttachments.push({
+                        key: refImage.file_url.url,
+                        name: refImage.name || path.basename(refImage.file_url.url) || "reference-image.png",
+                        identifier: util.uuid(),
+                        width: refImage.width || 1024,
+                        height: refImage.height || 1024,
+                    });
+                    logger.info(`参考图上传成功：${refImage.file_url.url}`);
+                }
+            }
+            if (!ratio && uploadResults.length > 0 && uploadResults[0]) {
+                const firstImage = uploadResults[0];
+                const size = normalizeImageSize(firstImage.width, firstImage.height);
+                if (size) {
+                    ratio = detectRatio(size.width, size.height);
+                    logger.info(`根据参考图尺寸自动设置比例: ${ratio} (${size.width}x${size.height})`);
+                } else {
+                    logger.warn(`参考图尺寸异常，跳过自动比例推断: ${firstImage.width}x${firstImage.height}`);
+                }
+            }
+        } catch (err: any) {
+            logger.error(`参考图上传失败：${err.message}`);
+            throw new APIException(EX.API_REQUEST_FAILED, `参考图上传失败: ${err.message || "未知错误"}`);
+        }
+    }
+    if (!ratio) ratio = "1:1";
+
+    if (uploadedAttachments.length > 0) {
+        await waitBeforeImageGenerationIfNeeded();
+    }
+
+    const contentBlocks: any[] = [];
+    if (uploadedAttachments.length > 0) {
+        contentBlocks.push({
+            block_type: 10052,
+            content: {
+                attachment_block: {
+                    attachments: uploadedAttachments.map(att => ({
+                        type: 1,
+                        identifier: att.identifier,
+                        image: {
+                            name: att.name,
+                            uri: att.key,
+                            image_ori: {
+                                url: "",
+                                width: att.width,
+                                height: att.height,
+                                format: "",
+                                url_formats: {}
+                            }
+                        },
+                        parse_state: 0,
+                        review_state: 1,
+                        upload_status: 1,
+                        progress: 100,
+                        src: ""
+                    }))
+                },
+                pc_event_block: ""
+            },
+            block_id: util.uuid(),
+            parent_id: "",
+            meta_info: [],
+            extra_info: {},
+            append_fields: []
+        });
+    }
+
+    const trimmedStyle = (style || "").trim();
+    const userInputContent = trimmedStyle && trimmedStyle.toLowerCase() !== "auto"
+        ? `${trimmedStyle} ${prompt}`
+        : prompt;
+
+    contentBlocks.push({
+        block_type: 10000,
+        content: {
+            text_block: {
+                text: `生成图片：${userInputContent}`,
+                icon_url: "",
+                icon_url_dark: "",
+                summary: ""
+            },
+            pc_event_block: ""
+        },
+        block_id: util.uuid(),
+        parent_id: "",
+        meta_info: [],
+        extra_info: {},
+        append_fields: []
+    });
+
+    const nowMs = Date.now();
+    const localConvId = `local_${util.generateRandomString({ length: 16, charset: "numeric" })}`;
+    const payload = {
+        client_meta: {
+            local_conversation_id: localConvId,
+            conversation_id: "",
+            bot_id: "7338286299411103781",
+            last_section_id: "",
+            last_message_index: null,
+            local_permissions: [
+                { permission_name: "ACCESS_COARSE_LOCATION", status: 3 },
+                { permission_name: "ACCESS_FINE_LOCATION", status: 3 },
+                { permission_name: "ACCESS_BACKGROUND_LOCATION", status: 3 }
+            ]
+        },
+        messages: [
+            {
+                local_message_id: util.uuid(),
+                content_block: contentBlocks,
+                message_status: 0
+            }
+        ],
+        option: {
+            send_message_scene: "",
+            create_time_ms: nowMs,
+            collect_id: "",
+            is_audio: false,
+            answer_with_suggest: false,
+            tts_switch: false,
+            need_deep_think: 0,
+            click_clear_context: false,
+            from_suggest: false,
+            is_regen: false,
+            is_replace: false,
+            is_from_click_option: false,
+            is_from_click_softlink: false,
+            disable_sse_cache: false,
+            select_text_action: "",
+            is_select_text: false,
+            resend_for_regen: false,
+            scene_type: 0,
+            unique_key: util.uuid(),
+            start_seq: 0,
+            need_create_conversation: true,
+            conversation_init_option: {
+                need_ack_conversation: true
+            },
+            regen_query_id: [],
+            edit_query_id: [],
+            regen_instruction: "",
+            no_replace_for_regen: false,
+            message_from: 0,
+            shared_app_name: "",
+            shared_app_id: "",
+            sse_recv_event_options: {
+                support_chunk_delta: true
+            },
+            support_lazy_fetch_stream: true,
+            is_ai_playground: false,
+            is_old_user: true,
+            general_task_param: {
+                server_do_compare: true
+            },
+            queue_client_state: {
+                queue_enabled: true,
+                queue_is_empty: true,
+                queue_submit_mode: 2
+            },
+            recovery_option: {
+                is_recovery: false,
+                req_create_time_sec: Math.floor(nowMs / 1000),
+                append_sse_event_scene: 0
+            },
+            message_storage_type: 0,
+            related_deleted_message_ids: {},
+            connector_info_list: [],
+            model_config: {
+                model_item_key: "",
+                model_extra_params: {}
+            },
+            aggregate_params: {
+                mention_skill_list: "[]",
+                mention_plugin_list: "[]",
+                mention_ext: "[{}]",
+                conversation_mode: "1",
+                mode_id: "",
+                model_item_key: "",
+                agent_mode: "",
+                reasoning_effort: "",
+                provider_id: ""
+            },
+            conversation_mode: 1
+        },
+        chat_ability: {
+            ability_type: 3,
+            ability_param: JSON.stringify({
+                ability_param: {
+                    model: resolvedModel,
+                    ratio,
+                    transparent: "false",
+                    input_box_content: {
+                        user_input_content: userInputContent,
+                        reply_message_format: "生成图片：%s"
+                    }
+                },
+                ability_type: 1
+            })
+        },
+        user_context: [],
+        ext: {
+            answer_with_suggest: "0",
+            sub_conv_firstmet_type: "1",
+            general_task_param: "{\"server_do_compare\":true}",
+            collection_id: "",
+            is_finish: "1",
+            conversation_init_option: "{\"need_ack_conversation\":true}",
+            commerce_credit_config_enable: "0"
+        }
+    };
+
+    return {
+        resolvedModel,
+        ratio,
+        localConvId,
+        payload
+    };
+}
+
 /**
- * 同步图片生成补全（对齐官方请求格式，新增extra字段）
+ * 同步图片生成补全（新版 /chat/completion + chat_ability 协议）
  * @param imageParams 图片生成参数 {model, prompt, ratio, style, referenceImage, genModel?: string}
  * @param account 账号信息对象或refreshToken字符串
  * @param assistantId 智能体ID
@@ -333,95 +633,14 @@ async function createImageCompletion(
     autoDelete = true
 ) {
     return (async () => {
-        let {prompt, ratio, style, referenceImage, model, genModel} = imageParams;
-        if (!genModel) {
-            genModel = AccountManager.getMappedModel((account as any).id, model);
-        }
-        logger.info(`收到图片生成请求：prompt=${prompt}, ratio=${ratio}, style=${style}, 参考图=${!!referenceImage}, 生图模型=${genModel}`);
         const context = normalizeAccount(account);
+        const { resolvedModel, ratio, localConvId, payload } = await prepareImageRequestPayload(imageParams, account, context);
+        logger.info(`收到图片生成请求：prompt=${imageParams.prompt}, ratio=${ratio}, style=${imageParams.style}, 参考图=${!!imageParams.referenceImage}, 生图模型=${resolvedModel}`);
 
-        let attachments: any[] = [];
-        if (referenceImage) {
-            const refImages = Array.isArray(referenceImage) ? referenceImage : [referenceImage];
-            try {
-                const uploadResults = await Promise.all(
-                    refImages.map(img => uploadFile(img, context))
-                );
-                for (const refImage of uploadResults) {
-                    if (refImage && refImage.file_url?.url) {
-                        attachments.push({
-                            type: "image",
-                            key: refImage.file_url.url,
-                            extra: {
-                                refer_types: "overall"
-                            },
-                            identifier: util.uuid(),
-                        });
-                        logger.info(`参考图上传成功：${refImage.file_url.url}`);
-                    }
-                }
-                if (!ratio && uploadResults.length > 0 && uploadResults[0]) {
-                    const firstImage = uploadResults[0];
-                    const size = normalizeImageSize(firstImage.width, firstImage.height);
-                    if (size) {
-                        ratio = detectRatio(size.width, size.height);
-                        logger.info(`根据参考图尺寸自动设置比例: ${ratio} (${size.width}x${size.height})`);
-                    } else {
-                        logger.warn(`参考图尺寸异常，跳过自动比例推断: ${firstImage.width}x${firstImage.height}`);
-                    }
-                }
-            } catch (err: any) {
-                logger.error(`参考图上传失败：${err.message}`);
-                throw new APIException(EX.API_REQUEST_FAILED, `参考图上传失败: ${err.message || "未知错误"}`);
-            }
-        }
-        if (!ratio) ratio = "1:1";
-
-        if (attachments.length > 0) {
-            await waitBeforeImageGenerationIfNeeded();
-        }
-
-        const contentJson = JSON.stringify({
-            text: `帮我生成图片：${prompt}\n风格：${style}\n比例：${ratio}`,
-            model: genModel,
-            template_type: "placeholder",
-            use_creation: false
-        });
-
-        const imageMessage = [
-            {
-                content: contentJson,
-                content_type: 2009,
-                attachments: attachments,
-            },
-        ];
-
-        const response = await request("post", "/samantha/chat/completion", context, {
-            data: {
-                messages: imageMessage,
-                completion_option: {
-                    is_regen: false,
-                    with_suggest: false,
-                    need_create_conversation: true,
-                    launch_stage: 1,
-                    is_replace: false,
-                    is_delete: false,
-                    message_from: 0,
-                    action_bar_skill_id: 3,
-                    use_auto_cot: false,
-                    resend_for_regen: false,
-                    enable_commerce_credit: false,
-                    event_id: "0"
-                },
-                evaluate_option: {
-                    web_ab_params: ""
-                },
-                conversation_id: "0",
-                local_conversation_id: `local_${util.generateRandomString({length: 16, charset: "numeric"})}`,
-                local_message_id: util.uuid()
-            },
+        const response = await request("post", "/chat/completion", context, {
+            data: payload,
             headers: {
-                Referer: "https://www.doubao.com/chat/",
+                Referer: `https://www.doubao.com/chat/${localConvId}`,
                 "agw-js-conv": "str, str",
             },
             timeout: 300000,
@@ -449,7 +668,7 @@ async function createImageCompletion(
         }
 
         const streamStartTime = util.timestamp();
-        const answer = await receiveStream(response.data);
+        const answer = await receiveStream(response.data, resolvedModel);
         if (!answer.id) {
             logger.warn(`图片生成流提前结束，未获取到会话 ID，耗时 ${util.timestamp() - streamStartTime}ms`);
             throw createRetryGenerationEmpty("会话 ID 为空，说明生成失败需重试");
@@ -489,7 +708,7 @@ async function createImageCompletion(
 }
 
 /**
- * 流式图片生成补全（新增参考图支持）
+ * 流式图片生成补全（新版 /chat/completion + chat_ability 协议）
  * @param imageParams 图片生成参数 {model, prompt, ratio, style, referenceImage}
  * @param account 账号信息对象或refreshToken字符串
  * @param assistantId 智能体ID
@@ -503,95 +722,14 @@ async function createImageCompletionStream(
     autoDelete = true
 ) {
     return (async () => {
-        let {prompt, ratio, style, referenceImage, model, genModel} = imageParams;
-        if (!genModel) {
-            genModel = AccountManager.getMappedModel((account as any).id, model);
-        }
-        logger.info(`收到流式图片生成请求：prompt=${prompt}, ratio=${ratio}, style=${style}, 参考图=${!!referenceImage}, 生图模型=${genModel}`);
         const context = normalizeAccount(account);
+        const { resolvedModel, ratio, localConvId, payload } = await prepareImageRequestPayload(imageParams, account, context);
+        logger.info(`收到流式图片生成请求：prompt=${imageParams.prompt}, ratio=${ratio}, style=${imageParams.style}, 参考图=${!!imageParams.referenceImage}, 生图模型=${resolvedModel}`);
 
-        let attachments: any[] = [];
-        if (referenceImage) {
-            const refImages = Array.isArray(referenceImage) ? referenceImage : [referenceImage];
-            try {
-                const uploadResults = await Promise.all(
-                    refImages.map(img => uploadFile(img, context))
-                );
-                for (const refImage of uploadResults) {
-                    if (refImage && refImage.file_url?.url) {
-                        attachments.push({
-                            type: "vlm_image",
-                            identifier: util.uuid(),
-                            name: refImage.name || "reference-image.png",
-                            key: refImage.file_url.url,
-                            file_review_state: 3,
-                            file_parse_state: 3,
-                            option: {width: refImage.width || 1, height: refImage.height || 1},
-                        });
-                        logger.info(`参考图上传成功：${refImage.file_url.url}`);
-                    }
-                }
-                if (!ratio && uploadResults.length > 0 && uploadResults[0]) {
-                    const firstImage = uploadResults[0];
-                    const size = normalizeImageSize(firstImage.width, firstImage.height);
-                    if (size) {
-                        ratio = detectRatio(size.width, size.height);
-                        logger.info(`根据参考图尺寸自动设置比例: ${ratio} (${size.width}x${size.height})`);
-                    } else {
-                        logger.warn(`参考图尺寸异常，跳过自动比例推断: ${firstImage.width}x${firstImage.height}`);
-                    }
-                }
-            } catch (err: any) {
-                logger.error(`参考图上传失败：${err.message}`);
-                throw new APIException(EX.API_REQUEST_FAILED, `参考图上传失败: ${err.message || "未知错误"}`);
-            }
-        }
-        if (!ratio) ratio = "1:1"; // 最终默认值
-
-        if (attachments.length > 0) {
-            await waitBeforeImageGenerationIfNeeded();
-        }
-
-        const imageMessage = [
-            {
-                content: JSON.stringify({
-                    text: `${prompt}\n风格：${style}\n比例：${ratio}`,
-                    model: genModel,
-                    template_type: "placeholder",
-                    use_creation: false
-                }),
-                content_type: 2009,
-                attachments: attachments, // 注入参考图
-                references: [],
-            },
-        ];
-
-        const response = await request("post", "/samantha/chat/completion", context, {
-            data: {
-                messages: imageMessage,
-                completion_option: {
-                    is_regen: false,
-                    with_suggest: false,
-                    need_create_conversation: true,
-                    launch_stage: 1,
-                    is_replace: false,
-                    is_delete: false,
-                    message_from: 0,
-                    action_bar_skill_id: 0,
-                    use_deep_think: false,
-                    use_auto_cot: false,
-                    resend_for_regen: false,
-                    enable_commerce_credit: false,
-                    event_id: "0"
-                },
-                evaluate_option: {web_ab_params: ""},
-                section_id: `26${util.generateRandomString({length: 16, charset: "numeric"})}`,
-                conversation_id: "0",
-                local_conversation_id: `local_16${util.generateRandomString({length: 14, charset: "numeric"})}`,
-                local_message_id: util.uuid()
-            },
+        const response = await request("post", "/chat/completion", context, {
+            data: payload,
             headers: {
-                Referer: "https://www.doubao.com/chat/",
+                Referer: `https://www.doubao.com/chat/${localConvId}`,
                 "agw-js-conv": "str, str",
             },
             timeout: 300000,
@@ -606,7 +744,7 @@ async function createImageCompletionStream(
             transStream.end(
                 `data: ${JSON.stringify({
                     id: "",
-                    model: MODEL_NAME,
+                    model: resolvedModel,
                     object: "image.completion.chunk",
                     choices: [
                         {
@@ -640,7 +778,7 @@ async function createImageCompletionStream(
                 return;
             }
             logger.warn(`流式图片生成失败 ${util.timestamp() - streamStartTime}ms，convId=${convId || 'EMPTY'}，reason=${reason || 'unknown'}`);
-        }, account, autoDelete);
+        }, resolvedModel);
     })().catch((err) => {
         logger.error(`流式图片生成响应错误: ${err.stack || String(err)}`);
         throw err;
@@ -1196,19 +1334,163 @@ async function uploadFile(
 }
 
 
+function checkImageGenerationLimitText(text?: string) {
+    if (!text) return;
+    if (text.includes("今天的生成次数已经达到上限") || text.includes("生成次数已经达到上限")) {
+        throw new APIException(
+            EX.API_REQUEST_FAILED,
+            "RETRY_GENERATION_LIMIT: 今天的生成次数已经达到上限，请换个账号或明天再试。"
+        );
+    }
+}
+
+interface ParsedNewSseDelta {
+    ignore?: boolean;
+    convId?: string;
+    text?: string;
+    urls: string[];
+    placeholderModel?: string;
+    reqKey?: string;
+    isEnd?: boolean;
+}
+
+function parseNewImageSseEvent(
+    eventName: string | undefined,
+    rawResult: any,
+    emittedImageKeys: Set<string>
+): ParsedNewSseDelta | null {
+    if (eventName === "SSE_HEARTBEAT" || eventName === "DOWNLINK_CMD") {
+        return { ignore: true, urls: [] };
+    }
+
+    const errCode = rawResult?.error_code || rawResult?.code;
+    const errMsg = rawResult?.error_msg || rawResult?.message || rawResult?.msg;
+    if (eventName === "STREAM_ERROR" || (errCode && errCode !== 0)) {
+        const detail = errMsg ? `${errCode || ""}-${errMsg}` : "触发频率限制或人机验证";
+        throw new APIException(EX.API_REQUEST_FAILED, `[请求doubao失败]: ${detail}`);
+    }
+
+    if (eventName === "SSE_ACK") {
+        return {
+            convId: rawResult?.ack_client_meta?.conversation_id || "",
+            urls: []
+        };
+    }
+    if (eventName === "FULL_MSG_NOTIFY") {
+        return {
+            convId: rawResult?.message?.conversation_id || "",
+            urls: []
+        };
+    }
+    if (eventName === "STREAM_MSG_NOTIFY") {
+        return {
+            convId: rawResult?.meta?.conversation_id || "",
+            urls: []
+        };
+    }
+    if (eventName === "SSE_REPLY_END") {
+        return {
+            urls: [],
+            isEnd: rawResult?.end_type === 3
+        };
+    }
+    if (eventName === "CHUNK_DELTA") {
+        const text = typeof rawResult?.text === "string" ? rawResult.text : "";
+        checkImageGenerationLimitText(text);
+        return { text, urls: [] };
+    }
+    if (eventName === "STREAM_CHUNK") {
+        let text = "";
+        let placeholderModel = "";
+        let reqKey = "";
+        const urls: string[] = [];
+
+        if (Array.isArray(rawResult?.patch_op)) {
+            for (const op of rawResult.patch_op) {
+                const val = op?.patch_value;
+                if (!val) continue;
+
+                if (Array.isArray(val.content_block)) {
+                    for (const block of val.content_block) {
+                        const blockType = block?.block_type;
+                        if (blockType === 2074) {
+                            const creationsPayload = block?.content?.creation_block || block?.content;
+                            urls.push(
+                                ...extractImageUrlsFromCreations(creationsPayload, emittedImageKeys, (meta) => {
+                                    if (meta.placeholderModel) placeholderModel = meta.placeholderModel;
+                                })
+                            );
+                        } else if (blockType === 10000) {
+                            const chunkText = block?.content?.text_block?.text;
+                            if (typeof chunkText === "string" && chunkText) {
+                                checkImageGenerationLimitText(chunkText);
+                                text += chunkText;
+                            }
+                        }
+                    }
+                }
+
+                const toolListRaw = val?.ext?.ai_creation_tool_list;
+                if (typeof toolListRaw === "string" && toolListRaw) {
+                    const toolList = _.attempt(() => JSON.parse(toolListRaw));
+                    if (!_.isError(toolList) && Array.isArray(toolList)) {
+                        for (const item of toolList) {
+                            if (item?.req_key) {
+                                reqKey = String(item.req_key);
+                            }
+                        }
+                    }
+                }
+
+                const fullContentRaw = val?.ext?.creation_full_content;
+                if (typeof fullContentRaw === "string" && fullContentRaw) {
+                    const fullBlocks = _.attempt(() => JSON.parse(fullContentRaw));
+                    if (!_.isError(fullBlocks) && Array.isArray(fullBlocks)) {
+                        for (const entry of fullBlocks) {
+                            const blockInfo = entry?.BlockInfo;
+                            if (blockInfo?.BlockType === 2074) {
+                                const creationsPayload = blockInfo?.BlockContent?.content?.creation_block || blockInfo?.BlockContent?.content;
+                                urls.push(
+                                    ...extractImageUrlsFromCreations(creationsPayload, emittedImageKeys, (meta) => {
+                                        if (!placeholderModel && meta.placeholderModel) {
+                                            placeholderModel = meta.placeholderModel;
+                                        }
+                                    })
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return {
+            text,
+            urls,
+            placeholderModel: placeholderModel || undefined,
+            reqKey: reqKey || undefined
+        };
+    }
+
+    return null;
+}
+
 /**
  * 从流接收完整的消息内容
  *
  * @param stream 消息流
  */
-async function receiveStream(stream: any): Promise<any> {
+async function receiveStream(stream: any, modelName: string = MODEL_NAME): Promise<any> {
     let temp = Buffer.from('');
     const imageUrls: string[] = [];
     const emittedImageKeys = new Set<string>();
+    let actualModel = "";
+    let actualReqKey = "";
+
     return new Promise((resolve, reject) => {
         const data = {
             id: "",
-            model: MODEL_NAME,
+            model: modelName,
             object: "chat.completion",
             choices: [
                 {
@@ -1227,13 +1509,36 @@ async function receiveStream(stream: any): Promise<any> {
         const finalize = () => {
             data.choices[0].message.content = data.choices[0].message.content.replace(/\n$/, "");
             data.choices[0].message.images = imageUrls;
+            if (actualModel || actualReqKey) {
+                logger.info(`[Image] 上游实际执行模型: placeholder=${actualModel || "unknown"}, req_key=${actualReqKey || "unknown"}`);
+            }
         };
         const parser = createParser((event) => {
             try {
                 if (event.type !== "event" || isEnd) return;
+                const eventName = (event as any).event as string | undefined;
+                if (eventName === "SSE_HEARTBEAT" || eventName === "DOWNLINK_CMD") return;
+
                 const rawResult = _.attempt(() => JSON.parse(event.data));
                 if (_.isError(rawResult))
                     throw new Error(`Stream response invalid: ${event.data}`);
+
+                const newDelta = parseNewImageSseEvent(eventName, rawResult, emittedImageKeys);
+                if (newDelta) {
+                    if (newDelta.ignore) return;
+                    if (newDelta.convId && !data.id) data.id = newDelta.convId;
+                    if (newDelta.placeholderModel) actualModel = newDelta.placeholderModel;
+                    if (newDelta.reqKey) actualReqKey = newDelta.reqKey;
+                    if (newDelta.text) data.choices[0].message.content += newDelta.text;
+                    if (newDelta.urls.length > 0) imageUrls.push(...newDelta.urls);
+                    if (newDelta.isEnd) {
+                        isEnd = true;
+                        finalize();
+                        return resolve(data);
+                    }
+                    return;
+                }
+
                 if (rawResult.code)
                     throw new APIException(EX.API_REQUEST_FAILED, `[请求doubao失败]: ${rawResult.code}-${rawResult.message}`);
                 if (rawResult.event_type == 2003) {
@@ -1257,12 +1562,7 @@ async function receiveStream(stream: any): Promise<any> {
                 if (!message || !message.content)
                     return;
                 const contentStr = typeof message.content === 'string' ? message.content : JSON.stringify(message.content || "");
-                if (contentStr.includes("今天的生成次数已经达到上限") || contentStr.includes("生成次数已经达到上限")) {
-                    throw new APIException(
-                        EX.API_REQUEST_FAILED,
-                        "RETRY_GENERATION_LIMIT: 今天的生成次数已经达到上限，请换个账号或明天再试。"
-                    );
-                }
+                checkImageGenerationLimitText(contentStr);
                 let text = "";
                 const parsed = _.attempt(() => JSON.parse(message.content));
                 if (!_.isError(parsed)) {
@@ -1279,7 +1579,9 @@ async function receiveStream(stream: any): Promise<any> {
                 if (ctype === 2074) {
                     const payload = _.isError(parsed) ? _.attempt(() => JSON.parse(message.content)) : parsed;
                     if (!_.isError(payload)) {
-                        imageUrls.push(...extractImageUrlsFromCreations(payload, emittedImageKeys));
+                        imageUrls.push(...extractImageUrlsFromCreations(payload, emittedImageKeys, (meta) => {
+                            if (meta.placeholderModel) actualModel = meta.placeholderModel;
+                        }));
                     }
                 }
             } catch (err) {
@@ -1305,6 +1607,8 @@ async function receiveStream(stream: any): Promise<any> {
         });
         stream.once("error", (err) => reject(err));
         stream.once("close", () => {
+            if (isEnd) return;
+            isEnd = true;
             finalize();
             if (!data.id) {
                 reject(createRetryGenerationEmpty("会话 ID 为空，说明生成失败需重试"));
@@ -1323,7 +1627,7 @@ async function receiveStream(stream: any): Promise<any> {
  */
 type StreamImageEndCallback = (result: { convId: string; imageCount: number; success: boolean; reason?: string }) => void;
 
-function createTransStream(stream: any, context: AccountContext, endCallback?: StreamImageEndCallback, hasTools = false, account?: any, promptText = "", autoDelete = true) {
+function createTransStream(stream: any, context: AccountContext, endCallback?: StreamImageEndCallback, modelName: string = MODEL_NAME) {
     let convId = "";
     let temp = Buffer.from('');
     const created = util.unixTimestamp();
@@ -1333,12 +1637,34 @@ function createTransStream(stream: any, context: AccountContext, endCallback?: S
     let usageSent = false;
     let finishing = false;
     let pendingPoll: Promise<void> | null = null;
+    let actualModel = "";
+    let actualReqKey = "";
+
+    const emitChunk = (content: string) => {
+        if (!content || transStream.closed) return;
+        transStream.write(`data: ${JSON.stringify({
+            id: convId,
+            model: modelName,
+            object: "chat.completion.chunk",
+            choices: [
+                {
+                    index: 0,
+                    delta: { role: "assistant", content },
+                    finish_reason: null,
+                },
+            ],
+            created,
+        })}\n\n`);
+    };
 
     const finishSuccess = () => {
         if (usageSent || transStream.closed) return;
+        if (actualModel || actualReqKey) {
+            logger.info(`[Image Stream] 上游实际执行模型: placeholder=${actualModel || "unknown"}, req_key=${actualReqKey || "unknown"}`);
+        }
         transStream.write(`data: ${JSON.stringify({
             id: convId,
-            model: MODEL_NAME,
+            model: modelName,
             object: "chat.completion.chunk",
             choices: [
                 {
@@ -1364,7 +1690,7 @@ function createTransStream(stream: any, context: AccountContext, endCallback?: S
         logger.warn(`[Image Stream] ${reason}`);
         transStream.write(`data: ${JSON.stringify({
             id: convId,
-            model: MODEL_NAME,
+            model: modelName,
             object: "chat.completion.chunk",
             choices: [
                 {
@@ -1404,7 +1730,7 @@ function createTransStream(stream: any, context: AccountContext, endCallback?: S
     transStream.write(
         `data: ${JSON.stringify({
             id: convId,
-            model: MODEL_NAME,
+            model: modelName,
             object: "chat.completion.chunk",
             choices: [
                 {
@@ -1419,9 +1745,37 @@ function createTransStream(stream: any, context: AccountContext, endCallback?: S
     const parser = createParser((event) => {
         try {
             if (event.type !== "event") return;
+            const eventName = (event as any).event as string | undefined;
+            if (eventName === "SSE_HEARTBEAT" || eventName === "DOWNLINK_CMD") return;
+
             const rawResult = _.attempt(() => JSON.parse(event.data));
             if (_.isError(rawResult))
                 throw new Error(`Stream response invalid: ${event.data}`);
+
+            const newDelta = parseNewImageSseEvent(eventName, rawResult, emittedImageKeys);
+            if (newDelta) {
+                if (newDelta.ignore) return;
+                if (newDelta.convId && !convId) convId = newDelta.convId;
+                if (newDelta.placeholderModel) actualModel = newDelta.placeholderModel;
+                if (newDelta.reqKey) actualReqKey = newDelta.reqKey;
+                if (newDelta.urls.length > 0) {
+                    if (!imageNoticeSent) {
+                        emitChunk(`\n[图片生成中（共${newDelta.urls.length}张）...]\n`);
+                        imageNoticeSent = true;
+                    }
+                    for (const url of newDelta.urls) {
+                        emitChunk(`${url}\n`);
+                    }
+                }
+                if (newDelta.text) {
+                    emitChunk(newDelta.text);
+                }
+                if (newDelta.isEnd) {
+                    scheduleFinalize();
+                }
+                return;
+            }
+
             if (rawResult.code)
                 throw new APIException(EX.API_REQUEST_FAILED, `[请求doubao失败]: ${rawResult.code}-${rawResult.message}`);
             if (rawResult.event_type == 2003) {
@@ -1449,44 +1803,14 @@ function createTransStream(stream: any, context: AccountContext, endCallback?: S
             if (ctype === 2074 && !_.isError(content)) {
                 const creations = Array.isArray((content as any).creations) ? (content as any).creations : [];
                 if (!imageNoticeSent && creations.length) {
-                    const notice = `\n[图片生成中（共${creations.length}张）...]\n`;
-                    transStream.write(`data: ${JSON.stringify({
-                        id: convId,
-                        model: MODEL_NAME,
-                        object: "chat.completion.chunk",
-                        choices: [
-                            {
-                                index: 0,
-                                delta: {role: "assistant", content: notice},
-                                finish_reason: null,
-                            },
-                        ],
-                        created,
-                    })}\n\n`);
+                    emitChunk(`\n[图片生成中（共${creations.length}张）...]\n`);
                     imageNoticeSent = true;
                 }
-                for (const c of creations) {
-                    const img = c?.image || {};
-                    const key = img?.key as string | undefined;
-                    // 优先提取无水印原图
-                    const url = img?.image_ori_raw?.url || img?.image_ori?.url || img?.image_preview?.url || img?.image_thumb?.url;
-                    if (key && url && !emittedImageKeys.has(key)) {
-                        emittedImageKeys.add(key);
-                        const md = `${url}\n`;
-                        transStream.write(`data: ${JSON.stringify({
-                            id: convId,
-                            model: MODEL_NAME,
-                            object: "chat.completion.chunk",
-                            choices: [
-                                {
-                                    index: 0,
-                                    delta: {role: "assistant", content: md},
-                                    finish_reason: null,
-                                },
-                            ],
-                            created,
-                        })}\n\n`);
-                    }
+                const urls = extractImageUrlsFromCreations(content, emittedImageKeys, (meta) => {
+                    if (meta.placeholderModel) actualModel = meta.placeholderModel;
+                });
+                for (const url of urls) {
+                    emitChunk(`${url}\n`);
                 }
             }
 
@@ -1500,19 +1824,7 @@ function createTransStream(stream: any, context: AccountContext, endCallback?: S
                 text = message.content;
             }
             if (text) {
-                transStream.write(`data: ${JSON.stringify({
-                    id: convId,
-                    model: MODEL_NAME,
-                    object: "chat.completion.chunk",
-                    choices: [
-                        {
-                            index: 0,
-                            delta: {role: "assistant", content: text},
-                            finish_reason: null,
-                        },
-                    ],
-                    created,
-                })}\n\n`);
+                emitChunk(text);
             }
         } catch (err) {
             logger.error(err);
@@ -1565,6 +1877,7 @@ export default {
     createImageCompletion,
     createImageCompletionStream,
     getTokenLiveStatus,
+    mapImageModelName,
     tokenSplit,
     uploadFile,
 };

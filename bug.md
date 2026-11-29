@@ -1801,3 +1801,31 @@ if errorlevel 1 goto :fail
 
 
 
+
+---
+
+## Bug #59: 不存在的生图模型静默兜底出图及接入新版 Seedream 5.5 协议 (Silent Image Model Fallback & New /chat/completion Protocol)
+
+**日期**：2026-11-29
+
+### 问题描述
+1. 在测试页面或生图接口中传入不存在的模型名（如 `Seedream 65`）时，系统不仅没有拦截报错，反而正常返回了生成的图片。
+2. 豆包网页端已将生图接口升级为 `POST /chat/completion` + `chat_ability (ability_type: 3)` 协议（支持 `Seedream 5.5`），而项目 `src/api/controllers/images.ts` 仍使用旧版 `POST /samantha/chat/completion`（`content_type: 2009`）。
+
+### 根本原因
+1. **双重缺失校验与上游静默回退**：
+   - 路由层 `src/api/routes/images.ts` 与 `src/api/routes/media.ts` 在池化模式下未像 `chat.ts` 一样校验 `ModelManager.getModelConfig(model)` 是否存在及启用。
+   - 控制器 `src/api/controllers/images.ts` 未维护豆包生图模型白名单，直接将未知模型名发给旧版 `/samantha/chat/completion`，而豆包上游对不认识的 `model` 字符串不会报错，而是静默降级为默认生图模型。
+2. **本地模型元数据 `type` 错配**：
+   - `data/models.json` 中 `Seedream 4.0`、`Seedream 4.5`、`Seedream 5.0 Lite` 及测试写入的 `Seedream 65` 的 `type` 均为 `"chat"`，导致后台 Playground 测试页将这些生图模型发送到了对话接口 `/v1/chat/completions`（该接口本身不向豆包传生图 `model` 字段，从而按默认画图工具出图）。
+3. **重图试循环提前抛出跳过失败日志**：
+   - `src/api/routes/images.ts` 重试 `catch` 块在非重试场景直接 `throw err`，跳过了循环外的 `requestLogger.addLog` 和 `FailureBody` 包装。
+
+### 修复方案
+1. **升级豆包新版生图协议与 SSE 解析**：
+   - 在 `src/api/controllers/images.ts` 中新增 `prepareImageRequestPayload` 与 `parseNewImageSseEvent`，统一将文生图/图生图（含 `block_type: 10052` 附件块）切换为新版 `POST /chat/completion` + `chat_ability (ability_type: 3)`，并兼容解析 `STREAM_CHUNK`、`CHUNK_DELTA`、`SSE_ACK`、`SSE_REPLY_END (end_type: 3)` 等事件，同时提取并记录上游实际执行的 `placeholder.description` 与 `req_key`。
+2. **严格模型白名单与路由层拦截**：
+   - 新增并导出 `mapImageModelName`，仅放行合法的豆包生图模型（`doubao-image` -> `Seedream 5.5`、`Seedream 4.0/4.2/4.5/5.0/5.0 Lite/5.5`），未命中直接快速失败抛错。
+   - 在 `src/api/routes/images.ts` 与 `src/api/routes/media.ts` 池化模式下增加 `ModelManager` 存在性与启用状态校验（未命中返回 404），并将 `images.ts` 非重试分支的 `throw err` 改为 `break` 以落盘失败日志。
+3. **自动纠偏 `ModelManager` 与补齐 `Seedream 5.5`**：
+   - 在 `src/lib/model-manager.ts` 初始化时自动把名称含 `seedream` 且 `type === "chat"` 的条目修正为 `"image"`，并自动补齐 `Seedream 5.5`；同步更新 `data/models.json` 与 `data/accounts.json`（移除测试残留 `Seedream 65`）。

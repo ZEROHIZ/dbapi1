@@ -1,6 +1,6 @@
 /**
  * @file images.ts
- * @description 图像生成路由，处理文生图、图生图及多图融合的同步与流式生成，包含即梦生图、OpenAI 代理中转、失败重试及全流程请求日志落盘。
+ * @description 图像生成路由，处理文生图、图生图及多图融合的同步与流式生成，包含池化模型存在性校验、即梦生图、OpenAI 代理中转、失败重试及全流程请求日志落盘。
  */
 
 import _ from 'lodash';
@@ -11,6 +11,7 @@ import SuccessfulBody from '@/lib/response/SuccessfulBody.ts';
 import images from '@/api/controllers/images.ts';
 import openaiProxy from '@/api/controllers/openai-proxy.ts';
 import AccountManager from '@/lib/account-manager.ts';
+import ModelManager from '@/lib/model-manager.ts';
 import APIException from '@/lib/exceptions/APIException.ts';
 import FailureBody from '@/lib/response/FailureBody.ts';
 import mediaTaskManager from '@/lib/media-task-manager.ts';
@@ -197,6 +198,26 @@ export default {
                              (model && model.startsWith('jimeng-')) || 
                              model === 'nanobanana' || 
                              model === 'nanobananapro';
+
+            if (isPooled && !isJimeng && !assistantId && model) {
+                const modelConfig = ModelManager.getModelConfig(model);
+                if (!modelConfig || !modelConfig.enabled) {
+                    const duration = Number(((Date.now() - requestStartTime) / 1000).toFixed(2));
+                    requestLogger.addLog({
+                        action: 'generate_image',
+                        model: model || 'doubao-image',
+                        tokenSummary: '未分配渠道',
+                        status: 'failed',
+                        progress: '100%',
+                        statusCode: 404,
+                        summary: `模型 '${model}' 不存在或未启用，请检查模型管理配置。`,
+                        duration,
+                        requestData: { model, prompt, ratio: size || ratio, style, referenceImage },
+                        responseData: { error: `模型 '${model}' 不存在或未启用` }
+                    }).catch(() => {});
+                    return new Response({ code: 404, msg: `模型 '${model}' 不存在或未启用，请检查模型管理配置。` }, { statusCode: 404 });
+                }
+            }
 
             if (isJimeng) {
                 let targetAccount = account;
@@ -510,7 +531,7 @@ export default {
                         l.warn(`[API] 策略触发重图试 (第 ${attempt}/${maxRetries} 次): ${statusCode || err.message}`);
                         continue;
                     }
-                    throw err;
+                    break;
                 }
             }
 

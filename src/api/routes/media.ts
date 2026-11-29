@@ -1,6 +1,6 @@
 /**
  * @file media.ts
- * @description 异步多媒体生成路由（图片、视频、音乐），负责异步任务创建、模型映射解析、账号池调度与任务状态查询。
+ * @description 异步多媒体生成路由（图片、视频、音乐），负责异步任务创建、池化模型存在性校验、模型映射解析、账号池调度与任务状态查询。
  */
 
 import _ from "lodash";
@@ -16,6 +16,8 @@ import music from "@/api/controllers/music.ts";
 import miaoxiangmusic from "@/api/controllers/miaoxiangmusic.ts";
 import openaiProxy from "@/api/controllers/openai-proxy.ts";
 import AccountManager from "@/lib/account-manager.ts";
+import ModelManager from "@/lib/model-manager.ts";
+import JimengModelManager from "@/lib/jimeng-model-manager.ts";
 import requestLogger from "@/lib/request-logger.ts";
 
 function isMiaoxiangModel(model?: string, accountId?: string): boolean {
@@ -128,7 +130,38 @@ export default {
                 .validate("headers.authorization", _.isString);
 
             const authHeader = request.headers.authorization || "";
-            const remaining = AccountManager.getTotalRemainingUsage("image", request.body.model);
+            const reqModel = request.body.model;
+            const isPooledReq = authHeader.includes("pooled") || authHeader.length < 20;
+            const isJimengReq = JimengModelManager.getEnabledModels().some(m => m.id === reqModel) ||
+                                (reqModel && reqModel.startsWith("jimeng-")) ||
+                                reqModel === "nanobanana" ||
+                                reqModel === "nanobananapro";
+            const isAssistantIdReq = !!(reqModel && /^[a-z0-9]{24,}$/.test(reqModel));
+
+            if (isPooledReq && !isJimengReq && !isAssistantIdReq && reqModel) {
+                const modelConfig = ModelManager.getModelConfig(reqModel);
+                if (!modelConfig || !modelConfig.enabled) {
+                    requestLogger.addLog({
+                        action: "generate_image",
+                        model: reqModel,
+                        tokenSummary: "未分配渠道",
+                        status: "failed",
+                        progress: "100%",
+                        statusCode: 404,
+                        summary: `模型 '${reqModel}' 不存在或未启用，请检查模型管理配置。`,
+                        duration: 0,
+                        requestData: request.body,
+                        responseData: { error: `模型 '${reqModel}' 不存在或未启用` }
+                    }).catch(() => {});
+                    return new Response({
+                        code: 404,
+                        msg: `模型 '${reqModel}' 不存在或未启用，请检查模型管理配置。`,
+                        data: null
+                    }, { statusCode: 404 });
+                }
+            }
+
+            const remaining = AccountManager.getTotalRemainingUsage("image", reqModel);
             if (remaining <= 0) {
                 requestLogger.addLog({
                     action: "generate_image",
