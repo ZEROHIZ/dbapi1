@@ -1849,3 +1849,29 @@ if errorlevel 1 goto :fail
    - 移除 `lockAccount()` 中的 `saveAccounts()`，为 `saveAccounts()` 增加 `setImmediate` 合并写盘并清理多余 `[DEBUG]` 日志。
 3. **抽离豆包公共模块与接入单元测试**：
    - 新增 `src/doubao/client.ts`、`src/doubao/uploader.ts`、`src/doubao/sse.ts`，统一各控制器基础设施及 `PC_VERSION` / 指纹常量，清理 ESM 中的 `require()`，并基于 `node:test` 新增 `tests/unit/auth.test.ts` 与 `tests/unit/sse.test.ts`。
+
+
+---
+
+## Bug #61: 新版 Seedream 协议 `ratio` 参数完全失效导致固定输出 1:1 / 随机横版 (Image Ratio Ignored)
+
+**日期**：2026-12-03
+
+### 问题描述
+1. 在升级新版 `/chat/completion` + `chat_ability (ability_type: 3)` 生图协议后，客户端传入 `ratio: "2:3"` 实测返回 `1536×1536`（1:1），传入 `ratio: "9:16"` 实测返回 `1536×1536` 或随机 `16:9` 横版，`ratio` 参数对 Seedream 系列生图模型完全不生效。
+2. 豆包网页端最新抓包已升级至 `pc_version=3.48.1`，并新增了 `Seedream 5.0 Pro` 模型，原白名单与 `ModelManager` 默认列表尚未收录。
+
+### 根本原因
+1. **协议文本块漏拼比例**：对比豆包网页端最新抓包，`POST /chat/completion` 中 `messages[].content_block[].content.text_block.text` 的真实格式为 `` `生成图片：${prompt}，${ratio}` ``（例如 `"生成图片：狗，9:16"`），而升级 `089de1a` 时将其写成了 `` `生成图片：${userInputContent}` ``，仅把 `ratio` 塞进了 `chat_ability.ability_param`。豆包上游仅靠 `ability_param.ratio` 不会按指定画幅出图（需 `text_block.text` 显式携带比例后缀）。
+2. **`size` / 全角冒号兼容缺失**：当调用方通过 `size` 传入 `1024x1792` 或误传全角冒号 `9：16` 时，非 `opendoubao` 路径未统一归一化为标准比例。
+
+### 修复方案
+1. **抽离纯逻辑协议模块 `src/doubao/image-protocol.ts`**：
+   - 新增 `buildImageTextBlockText`，在指定具体 `W:H` 比例时按最新抓包格式在 `text_block.text` 末尾拼接 `，${ratio}`（同时避免末尾已有相同比例时重复拼接）。
+   - 新增 `buildImageAbilityParam`，对齐最新抓包结构并移除冗余的 `transparent: "false"`。
+   - 新增 `normalizeImageRatio` 与 `resolveDoubaoImageModel`，统一兼容 `W:H`、全角冒号与 `WxH` 像素尺寸，并将 `Seedream 5.0 Pro` 加入模型白名单。
+2. **更新控制器、客户端版本与模型管理**：
+   - 在 `src/api/controllers/images.ts` 中接入上述纯逻辑协议函数。
+   - 将 `src/doubao/client.ts` 中的 `DOUBAO_PC_VERSION` 同步至 `"3.48.1"`，在 `src/lib/model-manager.ts` 中补齐 `Seedream 5.0 Pro`。
+3. **补充单元测试**：
+   - 新增 `tests/unit/image-protocol.test.ts`，覆盖 `buildImageTextBlockText`、`buildImageAbilityParam`、`normalizeImageRatio` 与 `resolveDoubaoImageModel`。

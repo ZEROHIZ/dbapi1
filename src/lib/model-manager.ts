@@ -1,6 +1,6 @@
 /**
  * @file model-manager.ts
- * @description 模型管理器，负责加载/持久化 models.json、自动补齐内置模型（含 Seedream 5.5 与妙响模型）、修正历史错误模型类型以及维护模型与渠道提供者的双向映射。
+ * @description 模型管理器，负责加载/持久化 models.json、自动补齐内置模型（含 Seedream 5.0 Pro / 5.5 与妙响模型）、修正历史错误模型类型以及维护模型与渠道提供者的双向映射。
  */
 
 import fs from "fs-extra";
@@ -56,6 +56,7 @@ class ModelManager {
                     { id: "Seedream 4.2", object: "model", owned_by: "doubao-free-api", backendModel: "Seedream 4.2", type: "image", enabled: true },
                     { id: "Seedream 4.5", object: "model", owned_by: "doubao-free-api", backendModel: "Seedream 4.5", type: "image", enabled: true },
                     { id: "Seedream 5.0 Lite", object: "model", owned_by: "doubao-free-api", backendModel: "Seedream 5.0 Lite", type: "image", enabled: true },
+                    { id: "Seedream 5.0 Pro", object: "model", owned_by: "doubao-free-api", backendModel: "Seedream 5.0 Pro", type: "image", enabled: true },
                     { id: "Seedream 5.5", object: "model", owned_by: "doubao-free-api", backendModel: "Seedream 5.5", type: "image", enabled: true }
                 ];
             }
@@ -68,16 +69,21 @@ class ModelManager {
                     modified = true;
                 }
             }
-            if (!this.models.some(item => item.id === "Seedream 5.5")) {
-                this.models.push({
-                    id: "Seedream 5.5",
-                    object: "model",
-                    owned_by: "doubao-free-api",
-                    backendModel: "Seedream 5.5",
-                    type: "image",
-                    enabled: true
-                });
-                modified = true;
+            for (const preset of [
+                { id: "Seedream 5.0 Pro", backendModel: "Seedream 5.0 Pro" },
+                { id: "Seedream 5.5", backendModel: "Seedream 5.5" }
+            ]) {
+                if (!this.models.some(item => item.id === preset.id)) {
+                    this.models.push({
+                        id: preset.id,
+                        object: "model",
+                        owned_by: "doubao-free-api",
+                        backendModel: preset.backendModel,
+                        type: "image",
+                        enabled: true
+                    });
+                    modified = true;
+                }
             }
             for (const item of this.models) {
                 if (item.id === "doubao-image" && item.type === "chat") {

@@ -16,7 +16,7 @@ import { logRequest } from "@/lib/debug-logger.ts";
 export const DOUBAO_ASSISTANT_ID = "497858";
 export const DOUBAO_BOT_ID = "7338286299411103781";
 export const DOUBAO_VERSION_CODE = "20800";
-export const DOUBAO_PC_VERSION = "3.47.4";
+export const DOUBAO_PC_VERSION = "3.48.1";
 export const DOUBAO_DEFAULT_FP = "verify_mo74hegl_65XSbmNq_VzEk_4xVN_82vA_eSxvgTxd2Jbb";
 
 export const DOUBAO_FAKE_HEADERS = {

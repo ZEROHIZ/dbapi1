@@ -1,6 +1,6 @@
 /**
  * 图像生成控制器 (Image Generation Controller)
- * 核心职责：基于公共豆包客户端/上传器/SSE 解析器与新版 /chat/completion + chat_ability(ability_type:3) 协议处理文生图/图生图、严格模型白名单校验及上游真实模型追踪。
+ * 核心职责：基于公共豆包客户端/上传器/SSE 解析器与新版生图协议模块（/chat/completion + chat_ability ability_type:3）处理文生图/图生图、严格模型白名单校验、画幅比例透传及上游真实模型追踪。
  */
 import { PassThrough } from "stream";
 import path from "path";
@@ -30,6 +30,13 @@ import {
     isGenerationLimitText,
     parseNewSseEvent,
 } from "@/doubao/sse.ts";
+import {
+    buildImageAbilityParam,
+    buildImageTextBlockText,
+    detectRatio,
+    normalizeImageRatio,
+    resolveDoubaoImageModel,
+} from "@/doubao/image-protocol.ts";
 
 // 模型名称
 const MODEL_NAME = "doubao";
@@ -39,23 +46,6 @@ async function request(method: string, uri: string, context: AccountContext, opt
     return doubaoRequest(method, uri, context, options, "Image Request");
 }
 
-const SUPPORTED_DOUBAO_IMAGE_MODELS: Record<string, string> = {
-    "doubao-image": "Seedream 5.5",
-    "doubao image": "Seedream 5.5",
-    "seedream 4.0": "Seedream 4.0",
-    "seedream4.0": "Seedream 4.0",
-    "seedream 4.2": "Seedream 4.2",
-    "seedream4.2": "Seedream 4.2",
-    "seedream 4.5": "Seedream 4.5",
-    "seedream4.5": "Seedream 4.5",
-    "seedream 5.0": "Seedream 5.0",
-    "seedream5.0": "Seedream 5.0",
-    "seedream 5.0 lite": "Seedream 5.0 Lite",
-    "seedream5.0 lite": "Seedream 5.0 Lite",
-    "seedream 5.5": "Seedream 5.5",
-    "seedream5.5": "Seedream 5.5",
-};
-
 /**
  * 严格校验并映射豆包生图模型名，未命中白名单直接抛出异常，避免上游静默回退
  */
@@ -64,41 +54,14 @@ export function mapImageModelName(model?: string, accountId?: string): string {
         throw new APIException(EX.API_REQUEST_FAILED, "model parameter is required");
     }
     const mapped = AccountManager.getMappedModel(accountId || "", model) || model;
-    const normalized = mapped.trim().toLowerCase().replace(/[-_]+/g, " ").replace(/\s+/g, " ");
-    const resolved = SUPPORTED_DOUBAO_IMAGE_MODELS[mapped.trim().toLowerCase()] || SUPPORTED_DOUBAO_IMAGE_MODELS[normalized];
+    const resolved = resolveDoubaoImageModel(mapped);
     if (resolved) {
         return resolved;
     }
     throw new APIException(
         EX.API_REQUEST_FAILED,
-        `Unsupported Doubao image model: ${model}${mapped !== model ? ` (mapped to: ${mapped})` : ""}. Supported models: doubao-image, Seedream 4.0, Seedream 4.2, Seedream 4.5, Seedream 5.0, Seedream 5.0 Lite, Seedream 5.5`
+        `Unsupported Doubao image model: ${model}${mapped !== model ? ` (mapped to: ${mapped})` : ""}. Supported models: doubao-image, Seedream 4.0, Seedream 4.2, Seedream 4.5, Seedream 5.0, Seedream 5.0 Lite, Seedream 5.0 Pro, Seedream 5.5`
     );
-}
-
-/**
- * 根据图片宽高自动推断最接近的标准比例
- */
-function detectRatio(width: number, height: number): string {
-    const r = width / height;
-    const ratios = [
-        { ratio: "1:1", value: 1 },
-        { ratio: "16:9", value: 16 / 9 },
-        { ratio: "9:16", value: 9 / 16 },
-        { ratio: "4:3", value: 4 / 3 },
-        { ratio: "3:4", value: 3 / 4 },
-        { ratio: "3:2", value: 3 / 2 },
-        { ratio: "2:3", value: 2 / 3 },
-    ];
-    let closest = ratios[0];
-    let minDiff = Math.abs(r - closest.value);
-    for (const entry of ratios) {
-        const diff = Math.abs(r - entry.value);
-        if (diff < minDiff) {
-            minDiff = diff;
-            closest = entry;
-        }
-    }
-    return closest.ratio;
 }
 
 function createRetryGenerationEmpty(reason: string) {
@@ -152,6 +115,7 @@ async function prepareImageRequestPayload(
     context: AccountContext
 ) {
     let { prompt, ratio, style, referenceImage, model, genModel } = imageParams;
+    ratio = normalizeImageRatio(ratio);
     const resolvedModel = mapImageModelName(genModel || model, (account as any)?.id);
 
     const uploadedAttachments: UploadedImageAttachment[] = [];
@@ -240,7 +204,7 @@ async function prepareImageRequestPayload(
         block_type: 10000,
         content: {
             text_block: {
-                text: `生成图片：${userInputContent}`,
+                text: buildImageTextBlockText(userInputContent, ratio),
                 icon_url: "",
                 icon_url_dark: "",
                 summary: ""
@@ -349,17 +313,10 @@ async function prepareImageRequestPayload(
         },
         chat_ability: {
             ability_type: 3,
-            ability_param: JSON.stringify({
-                ability_param: {
-                    model: resolvedModel,
-                    ratio,
-                    transparent: "false",
-                    input_box_content: {
-                        user_input_content: userInputContent,
-                        reply_message_format: "生成图片：%s"
-                    }
-                },
-                ability_type: 1
+            ability_param: buildImageAbilityParam({
+                model: resolvedModel,
+                ratio,
+                userInputContent
             })
         },
         user_context: [],
@@ -841,21 +798,21 @@ function createTransStream(stream: any, context: AccountContext, endCallback?: S
     };
 
     !transStream.closed &&
-    transStream.write(
-        `data: ${JSON.stringify({
-            id: convId,
-            model: modelName,
-            object: "chat.completion.chunk",
-            choices: [
-                {
-                    index: 0,
-                    delta: {role: "assistant", content: ""},
-                    finish_reason: null,
-                },
-            ],
-            created,
-        })}\n\n`
-    );
+        transStream.write(
+            `data: ${JSON.stringify({
+                id: convId,
+                model: modelName,
+                object: "chat.completion.chunk",
+                choices: [
+                    {
+                        index: 0,
+                        delta: { role: "assistant", content: "" },
+                        finish_reason: null,
+                    },
+                ],
+                created,
+            })}\n\n`
+        );
     const parser = createParser((event) => {
         try {
             if (event.type !== "event") return;
