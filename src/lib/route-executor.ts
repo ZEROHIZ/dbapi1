@@ -10,6 +10,7 @@ import environment from "@/lib/environment.ts";
 import APIException from "@/lib/exceptions/APIException.ts";
 import logger from "@/lib/logger.ts";
 import requestLogger from "@/lib/request-logger.ts";
+import { computeRateLimitBackoffMs, isRateLimitError } from "@/lib/scheduler.ts";
 import FailureBody from "@/lib/response/FailureBody.ts";
 import Response from "@/lib/response/Response.ts";
 
@@ -171,6 +172,7 @@ export interface ExecuteWithRetryOptions {
  */
 export async function executeWithAccountRetry(opts: ExecuteWithRetryOptions): Promise<any> {
     const maxRetries = opts.maxRetries ?? 3;
+    const excludeAccountIds = new Set<string>();
     let attempt = 0;
     let lastError: any;
     let lastAccount: any = opts.initialAccount;
@@ -193,7 +195,15 @@ export async function executeWithAccountRetry(opts: ExecuteWithRetryOptions): Pr
 
         try {
             if (opts.isPooled) {
-                currentAccount = await AccountManager.acquireToken(opts.requestType, opts.routeModel);
+                try {
+                    currentAccount = await AccountManager.acquireToken(opts.requestType, opts.routeModel, excludeAccountIds);
+                } catch (acquireErr: any) {
+                    // 若排除已失败账号后无其他可用账号，保留真实的业务异常（如 710022004-rate limited）返回
+                    if (lastError && attempt > 1) {
+                        break;
+                    }
+                    throw acquireErr;
+                }
             } else if (opts.matchedAccount) {
                 AccountManager.lockAccount(opts.matchedAccount, opts.requestType);
                 currentAccount = opts.matchedAccount;
@@ -222,14 +232,29 @@ export async function executeWithAccountRetry(opts: ExecuteWithRetryOptions): Pr
             }
             releaseAccount();
 
+            const rateLimited = isRateLimitError(err);
+            if (rateLimited) {
+                policyAction = "retry";
+                if (opts.isPooled && currentAccount?.id) {
+                    excludeAccountIds.add(currentAccount.id);
+                    await AccountManager.markAccountRateLimited(currentAccount.id, 90_000, err?.message || "710022004-rate limited");
+                }
+            }
+
             if (err?.message && err.message.includes("RETRY_GENERATION_EMPTY")) {
                 policyAction = "retry";
+                if (opts.isPooled && currentAccount?.id) {
+                    excludeAccountIds.add(currentAccount.id);
+                }
             }
 
             if (err?.message && (err.message.includes("RETRY_GENERATION_LIMIT") || err.message.includes("生成次数已经达到上限"))) {
                 policyAction = "retry";
                 const targetAccount = opts.isPooled ? currentAccount : opts.matchedAccount;
                 if (targetAccount) {
+                    if (opts.isPooled && targetAccount.id) {
+                        excludeAccountIds.add(targetAccount.id);
+                    }
                     markAccountTypeLimitReached(targetAccount, opts.requestType);
                     await AccountManager.saveAccounts();
                     logger.warn(`[API] 账号 [${targetAccount.name}] 达到 ${opts.requestType} 生成次数上限，已更新用量并保存`);
@@ -237,7 +262,13 @@ export async function executeWithAccountRetry(opts: ExecuteWithRetryOptions): Pr
             }
 
             if (policyAction === "retry" && attempt < maxRetries) {
-                logger.warn(`[API] 策略触发重试 (第 ${attempt}/${maxRetries} 次): ${statusCode || err?.message}`);
+                if (rateLimited) {
+                    const backoffMs = computeRateLimitBackoffMs(attempt);
+                    logger.warn(`[API] 触发限流/风控重试 (第 ${attempt}/${maxRetries} 次)，退避 ${backoffMs}ms 后换号: ${err?.message}`);
+                    await new Promise((resolve) => setTimeout(resolve, backoffMs));
+                } else {
+                    logger.warn(`[API] 策略触发重试 (第 ${attempt}/${maxRetries} 次): ${statusCode || err?.message}`);
+                }
                 continue;
             }
             break;

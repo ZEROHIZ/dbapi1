@@ -171,7 +171,16 @@ test("parseNewSseEvent 识别推理块、错误事件、上限文本及 convId �
 
     const errEv = parseNewSseEvent("STREAM_ERROR", { error_code: 429, error_msg: "rate limited" });
     assert.equal(errEv?.error?.code, 429);
-    assert.match(errEv?.error?.message || "", /429-rate limited/);
+    assert.equal(errEv?.error?.message, "429-rate limited");
+
+    const errWithDetail = parseNewSseEvent("STREAM_ERROR", {
+        error_code: 710022004,
+        error_msg: "rate limited",
+        sub_error_code: 1002,
+        verify_type: "slide",
+    });
+    assert.match(errWithDetail?.error?.message || "", /710022004-rate limited \| detail=/);
+    assert.match(errWithDetail?.error?.message || "", /"verify_type":"slide"/);
 
     assert.equal(isGenerationLimitText("今天的生成次数已经达到上限，请明天再试"), true);
     assert.equal(isGenerationLimitText("正常生成中"), false);

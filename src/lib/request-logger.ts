@@ -156,8 +156,13 @@ class RequestLoggerManager {
         return target;
     }
 
+    private resolveLogTokenSummary(item: RequestLogEntry): string {
+        const dynamicSummary = item.accountId ? AccountManager.getAccountDisplayName(item.accountId) : item.tokenSummary;
+        return dynamicSummary || item.tokenSummary || "未知";
+    }
+
     /**
-     * 获取日志列表（支持分页、模型筛选及分类搜索）
+     * 获取日志列表（支持分页、Token渠道筛选、操作类型/状态筛选及关键词搜索）
      */
     public getLogs(query: {
         page?: number;
@@ -165,8 +170,37 @@ class RequestLoggerManager {
         keyword?: string;
         action?: string;
         status?: string;
+        account?: string;
     } = {}) {
+        // 汇总所有可选 Token/渠道（合并当前已配置账号 + 历史日志出现过的账号/渠道）
+        const optionMap = new Map<string, { value: string; label: string; count: number }>();
+        for (const acc of AccountManager.getAccountsData()) {
+            const label = AccountManager.getAccountDisplayName(acc.id);
+            optionMap.set(acc.id, { value: acc.id, label, count: 0 });
+        }
+        for (const l of this.logs) {
+            const label = this.resolveLogTokenSummary(l);
+            const key = l.accountId || `summary:${label}`;
+            const existing = optionMap.get(key);
+            if (existing) {
+                existing.count += 1;
+                existing.label = label;
+            } else {
+                optionMap.set(key, { value: key, label, count: 1 });
+            }
+        }
+        const accounts = [...optionMap.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, "zh-CN"));
+
         let result = [...this.logs];
+
+        if (query.account && query.account !== "all") {
+            const accFilter = query.account;
+            result = result.filter(l => {
+                const label = this.resolveLogTokenSummary(l);
+                const key = l.accountId || `summary:${label}`;
+                return key === accFilter || l.accountId === accFilter || label === accFilter;
+            });
+        }
 
         if (query.action && query.action !== "all") {
             result = result.filter(l =>
@@ -181,12 +215,30 @@ class RequestLoggerManager {
 
         if (query.keyword) {
             const kw = query.keyword.toLowerCase();
-            result = result.filter(l =>
-                l.model?.toLowerCase().includes(kw) ||
-                l.tokenSummary?.toLowerCase().includes(kw) ||
-                l.summary?.toLowerCase().includes(kw) ||
-                l.action?.toLowerCase().includes(kw)
-            );
+            result = result.filter(l => {
+                const label = this.resolveLogTokenSummary(l);
+                return (
+                    l.model?.toLowerCase().includes(kw) ||
+                    label.toLowerCase().includes(kw) ||
+                    l.tokenSummary?.toLowerCase().includes(kw) ||
+                    l.summary?.toLowerCase().includes(kw) ||
+                    l.action?.toLowerCase().includes(kw)
+                );
+            });
+        }
+
+        let completedCount = 0;
+        let failedCount = 0;
+        let rateLimitedCount = 0;
+        for (const l of result) {
+            if (l.status === "completed") completedCount++;
+            else if (l.status === "failed") {
+                failedCount++;
+                const s = (l.summary || "").toLowerCase();
+                if (s.includes("710022004") || s.includes("rate limited") || l.statusCode === 429) {
+                    rateLimitedCount++;
+                }
+            }
         }
 
         const page = Math.max(1, Number(query.page || 1));
@@ -197,10 +249,11 @@ class RequestLoggerManager {
 
         // 动态读取最新的账号备注/名称，确保改了备注后历史日志同步展示最新的备注
         const items = result.slice(startIndex, startIndex + pageSize).map(item => {
-            const dynamicSummary = item.accountId ? AccountManager.getAccountDisplayName(item.accountId) : item.tokenSummary;
+            const resolvedLabel = this.resolveLogTokenSummary(item);
             return {
                 ...item,
-                tokenSummary: dynamicSummary || item.tokenSummary
+                tokenSummary: resolvedLabel,
+                accountKey: item.accountId || `summary:${resolvedLabel}`
             };
         });
 
@@ -209,7 +262,13 @@ class RequestLoggerManager {
             total,
             page,
             pageSize,
-            totalPages
+            totalPages,
+            accounts,
+            stats: {
+                completed: completedCount,
+                failed: failedCount,
+                rateLimited: rateLimitedCount
+            }
         };
     }
 

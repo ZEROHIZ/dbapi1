@@ -15,6 +15,7 @@ import ModelManager from "./model-manager.ts";
 import JimengModelManager from "./jimeng-model-manager.ts";
 import APIException from './exceptions/APIException.ts';
 import { generateApiKey, parseKeyList } from "@/lib/auth.ts";
+import { diffModelLists, parseModelList, selectAccountLruWeighted } from "@/lib/scheduler.ts";
 
 
 const DATA_DIR = path.join(process.cwd(), "data");
@@ -261,7 +262,6 @@ export type RequestType = "chat" | "image" | "video" | "music";
 
 class AccountManager extends EventEmitter {
   private accounts: Account[] = [];
-  private lastRoundRobinIndex: number = -1; // 用于轮询
   private browserProbeJobRunning: boolean = false;
   private settings: Settings = {
     cooldownTime: 10000,
@@ -282,37 +282,72 @@ class AccountManager extends EventEmitter {
   private saveQueue: Promise<void> = Promise.resolve();
   private saveScheduled: Promise<void> | null = null;
 
-  // 队列中需要记录请求类型
+  // 队列中需要记录请求类型与已排除的失败账号
   private queue: Array<{ 
       type: RequestType;
       modelId?: string;
+      excludeAccountIds?: Set<string>;
       resolve: (account: Account) => void; 
       reject: (err: any) => void 
   }> = [];
 
   /**
-   * 将账号支持的模型列表与模型管理器中的提供者配置同步（双向同步）
-   * @param specificChannel 可选，只同步特定渠道
+   * 当模型管理页面手动修改某模型的提供者列表时，仅增量同步该单个模型到对应渠道的所有账号
    */
-  public async syncAccountModelsWithModelProviders(specificChannel?: string) {
-      const targetChannels = specificChannel ? [specificChannel] : [...new Set(this.accounts.map(a => a.name))];
+  public async applyModelProviderDiff(modelId: string, addedProviders: string[], removedProviders: string[]) {
+      if (!modelId) return;
       let modified = false;
+      const addedLower = new Set(addedProviders.map(p => p.toLowerCase()));
+      const removedLower = new Set(removedProviders.map(p => p.toLowerCase()));
 
-      for (const channelName of targetChannels) {
-          const supportedModels = ModelManager.getModelsByProvider(channelName);
-          const modelsString = supportedModels.join(', ');
+      this.accounts.forEach(acc => {
+          if (this.isBrowserManagedAccount(acc)) return;
+          const chLower = (acc.name || "").toLowerCase();
+          if (!chLower) return;
 
-          this.accounts.forEach(acc => {
-              if (acc.name === channelName && acc.models !== modelsString) {
-                  acc.models = modelsString;
+          if (addedLower.has(chLower)) {
+              const list = parseModelList(acc.models);
+              if (!list.includes(modelId)) {
+                  list.push(modelId);
+                  acc.models = list.join(', ');
                   modified = true;
               }
-          });
-      }
+          } else if (removedLower.has(chLower)) {
+              const list = parseModelList(acc.models);
+              const filtered = list.filter(m => m !== modelId);
+              if (filtered.length !== list.length) {
+                  acc.models = filtered.join(', ');
+                  modified = true;
+              }
+          }
+      });
 
       if (modified) {
           await this.saveAccounts();
-          logger.info("[AccountManager] 已自动同步渠道支持模型列表 [" + targetChannels.join(", ") + "]");
+          logger.info(`[AccountManager] 已按模型 [${modelId}] 的提供者变更增量同步渠道模型列表`);
+      }
+  }
+
+  /**
+   * 当模型管理页面删除某个模型时，从所有账号的支持模型列表中一并清理
+   */
+  public async removeModelFromAllAccounts(modelId: string) {
+      if (!modelId) return;
+      let modified = false;
+
+      this.accounts.forEach(acc => {
+          if (this.isBrowserManagedAccount(acc)) return;
+          const list = parseModelList(acc.models);
+          const filtered = list.filter(m => m !== modelId);
+          if (filtered.length !== list.length) {
+              acc.models = filtered.join(', ');
+              modified = true;
+          }
+      });
+
+      if (modified) {
+          await this.saveAccounts();
+          logger.info(`[AccountManager] 已从所有账号中移除已删除模型: ${modelId}`);
       }
   }
 
@@ -641,7 +676,7 @@ class AccountManager extends EventEmitter {
           }, 0);
   }
 
-  private tryGetAvailableAccount(type: RequestType, modelId?: string): Account | null {
+  private tryGetAvailableAccount(type: RequestType, modelId?: string, excludeAccountIds?: Set<string>): Account | null {
     const total = this.accounts.length;
     if (total === 0) return null;
 
@@ -650,9 +685,10 @@ class AccountManager extends EventEmitter {
 
     // 第一步：筛选出所有当前符合条件的账号
     for (const a of this.accounts) {
+        if (excludeAccountIds && excludeAccountIds.has(a.id)) continue;
         if (!this.isAccountSupportingModel(a, type, modelId)) continue;
         
-        // 检查状态码策略导致的长冷却
+        // 检查状态码策略或限流导致的冷却
         if (a.cooldownUntil && a.cooldownUntil > now) continue;
 
         // 检查运行时状态（BUSY/COOLDOWN）
@@ -669,25 +705,16 @@ class AccountManager extends EventEmitter {
 
     if (availableAccounts.length === 0) return null;
 
-    // 第二步：按权重降序排序
-    availableAccounts.sort((a, b) => (b.weight || 1) - (a.weight || 1));
-
-    // 第三步：取出所有最高权重的账号
-    const highestWeight = availableAccounts[0].weight || 1;
-    const topWeightAccounts = availableAccounts.filter(a => (a.weight || 1) === highestWeight);
-
-    // 第四步：在最高权重账号池中轮询，分散请求压力
-    // 这里借助 lastRoundRobinIndex 实现简单轮询选择
-    this.lastRoundRobinIndex = (this.lastRoundRobinIndex + 1) % topWeightAccounts.length;
-    return topWeightAccounts[this.lastRoundRobinIndex];
+    // 第二步：按“最久未使用（LRU）× 权重”选择最冷/最均衡的账号，避免连续命中热号
+    return selectAccountLruWeighted(availableAccounts, now);
   }
 
 
-  public acquireToken(type: RequestType = 'chat', modelId?: string): Promise<Account> {
+  public acquireToken(type: RequestType = 'chat', modelId?: string, excludeAccountIds?: Set<string>): Promise<Account> {
     return new Promise((resolve, reject) => {
       const isJimeng = this.isJimengModel(modelId);
       // 1. 检查是否有任何账号支持该请求
-      const existsCapable = this.accounts.some(a => {
+      const capableAccounts = this.accounts.filter(a => {
           if (!a.enabled) return false;
           if (this.isBrowserManagedAccount(a)) return false;
           if (isJimeng) {
@@ -708,10 +735,19 @@ class AccountManager extends EventEmitter {
           return true;
       });
 
-      if (!existsCapable) {
+      if (capableAccounts.length === 0) {
           return reject(
               new APIException([-403, "暂无启用的渠道支持 [" + type + (modelId ? ":" + modelId : "") + "]"])
           );
+      }
+
+      if (excludeAccountIds && excludeAccountIds.size > 0) {
+          const remainingCandidates = capableAccounts.filter(a => !excludeAccountIds.has(a.id));
+          if (remainingCandidates.length === 0) {
+              return reject(
+                  new APIException([-429, "所有支持 [" + type + (modelId ? ":" + modelId : "") + "] 的账号均已在本轮重试中失败"])
+              );
+          }
       }
 
       // 2. 检查这些支持账号的剩余额度
@@ -723,16 +759,28 @@ class AccountManager extends EventEmitter {
       }
 
       // 3. 尝试获取空闲账号
-      const account = this.tryGetAvailableAccount(type, modelId);
+      const account = this.tryGetAvailableAccount(type, modelId, excludeAccountIds);
       if (account) {
         this.lockAccount(account, type);
         resolve(account);
       } else {
         // 4. 进入队列：只有确认有额度、只是暂时无空闲账号时才排队
-        this.queue.push({ type, modelId, resolve: (account: Account) => resolve(account), reject });
+        this.queue.push({ type, modelId, excludeAccountIds, resolve: (account: Account) => resolve(account), reject });
         logger.info("[AccountManager] 暂无可用账号，请求进入队列 [" + type + ":" + (modelId || "any") + "]，当前队列长度: " + this.queue.length);
       }
     });
+  }
+
+  /**
+   * 为触发上游限流（如 710022004-rate limited）的账号施加短时冷却，防止后续请求立即再抽中
+   */
+  public async markAccountRateLimited(accountId: string, durationMs: number = 90_000, reason: string = "710022004-rate limited") {
+    const account = this.accounts.find(a => a.id === accountId);
+    if (!account) return;
+    account.cooldownUntil = Math.max(account.cooldownUntil || 0, Date.now() + Math.max(1000, durationMs));
+    account.cooldownReason = reason;
+    logger.warn(`[AccountManager] 账号 [${account.name}${account.remark ? ` (${account.remark})` : ""}] 触发限流/风控，挂起冷却 ${Math.round(durationMs / 1000)}s: ${reason}`);
+    await this.saveAccounts();
   }
 
   public lockAccount(account: Account, type: RequestType) {
@@ -782,7 +830,7 @@ class AccountManager extends EventEmitter {
     // 遍历队列，寻找第一个能被满足的请求
     for (let i = 0; i < this.queue.length; i++) {
         const req = this.queue[i];
-        const account = this.tryGetAvailableAccount(req.type, req.modelId);
+        const account = this.tryGetAvailableAccount(req.type, req.modelId, req.excludeAccountIds);
         
         if (account) {
             this.queue.splice(i, 1);
@@ -1146,9 +1194,43 @@ class AccountManager extends EventEmitter {
       }
       
       const { mergePolicy, ...rest } = updates;
+      const targetChannelName = this.accounts[index].name;
+      const isManagedAccount = this.isBrowserManagedAccount(this.accounts[index]);
+      const hasModelsUpdate = updates.models !== undefined && !isManagedAccount;
+
+      // 计算同名渠道更新前的全部支持模型并集（方案 2：同名渠道联动同步）
+      let prevChannelModels: string[] = [];
+      if (hasModelsUpdate) {
+        const prevSet = new Set<string>();
+        for (const acc of this.accounts) {
+          if (acc.name === targetChannelName && !this.isBrowserManagedAccount(acc)) {
+            for (const m of parseModelList(acc.models)) {
+              prevSet.add(m);
+            }
+          }
+        }
+        prevChannelModels = [...prevSet];
+      }
+
       this.accounts[index] = { ...this.accounts[index], ...rest, mergePolicy: mergePolicy || this.accounts[index].mergePolicy || "merge" };
       if (!wasEnabled && updates.enabled) this.processQueue();
-      if (updates.models) await this.syncModels(updates.models, this.accounts[index].name, mergePolicy);
+
+      if (hasModelsUpdate) {
+        const { nextStr, added, removed } = diffModelLists(prevChannelModels, updates.models);
+        // 联动同步同名渠道下的所有非浏览器 Key
+        this.accounts.forEach(acc => {
+          if (acc.name === targetChannelName && !this.isBrowserManagedAccount(acc)) {
+            acc.models = nextStr;
+          }
+        });
+        if (added.length > 0) {
+          await this.syncModels(added.join(", "), targetChannelName, mergePolicy);
+        }
+        if (removed.length > 0) {
+          await ModelManager.removeProviderFromModels(removed, targetChannelName);
+        }
+      }
+
       await this.saveAccounts();
       return this.accounts[index];
     }

@@ -1449,10 +1449,14 @@ preloadTemplates().then(() => {
                 // --- 结构化请求日志 (Request Logs) 逻辑 ---
                 const requestLogs = ref([]);
                 const logSearchQuery = ref('');
+                const logAccountFilter = ref('all');
+                const logAccountOptions = ref([]);
                 const logActionFilter = ref('all');
                 const logStatusFilter = ref('all');
+                const logFilteredStats = ref({ completed: 0, failed: 0, rateLimited: 0 });
                 const requestLogsPagination = ref({ page: 1, pageSize: 20, totalPages: 1, total: 0 });
                 const logDetailModal = ref({ show: false, data: null });
+                let logSearchTimer = null;
 
                 const fetchRequestLogs = async (page = 1) => {
                     try {
@@ -1460,6 +1464,7 @@ preloadTemplates().then(() => {
                             page: String(page),
                             pageSize: '20',
                             keyword: logSearchQuery.value || '',
+                            account: logAccountFilter.value || 'all',
                             action: logActionFilter.value || 'all',
                             status: logStatusFilter.value || 'all'
                         });
@@ -1467,6 +1472,12 @@ preloadTemplates().then(() => {
                         const data = await res.json();
                         if (data.code === 0 && data.data) {
                             requestLogs.value = data.data.items || [];
+                            if (Array.isArray(data.data.accounts)) {
+                                logAccountOptions.value = data.data.accounts;
+                            }
+                            if (data.data.stats) {
+                                logFilteredStats.value = data.data.stats;
+                            }
                             requestLogsPagination.value = {
                                 page: data.data.page,
                                 pageSize: data.data.pageSize,
@@ -1477,6 +1488,28 @@ preloadTemplates().then(() => {
                     } catch (e) {
                         console.error('加载请求日志失败:', e);
                     }
+                };
+
+                const onLogSearchInput = () => {
+                    if (logSearchTimer) clearTimeout(logSearchTimer);
+                    logSearchTimer = setTimeout(() => {
+                        fetchRequestLogs(1);
+                    }, 300);
+                };
+
+                const filterLogsByAccount = (log) => {
+                    if (!log) return;
+                    const key = log.accountKey || log.accountId || (log.tokenSummary ? `summary:${log.tokenSummary}` : 'all');
+                    logAccountFilter.value = key;
+                    fetchRequestLogs(1);
+                };
+
+                const resetLogFilters = () => {
+                    logSearchQuery.value = '';
+                    logAccountFilter.value = 'all';
+                    logActionFilter.value = 'all';
+                    logStatusFilter.value = 'all';
+                    fetchRequestLogs(1);
                 };
 
                 const filteredRequestLogs = computed(() => requestLogs.value);
@@ -2084,8 +2117,8 @@ preloadTemplates().then(() => {
                 openJimengModelModal, saveJimengModel, deleteJimengModel, toggleJimengModelEnabled,
 
                 // 结构化请求日志 (Request Logs)
-                requestLogs, logSearchQuery, logActionFilter, logStatusFilter, requestLogsPagination, logDetailModal, filteredRequestLogs,
-                fetchRequestLogs, changeLogPage, openLogDetailModal, closeLogDetailModal, clearRequestLogs, extractedMediaUrls, isImageUrl, isVideoUrl, isAudioUrl,
+                requestLogs, logSearchQuery, logAccountFilter, logAccountOptions, logActionFilter, logStatusFilter, logFilteredStats, requestLogsPagination, logDetailModal, filteredRequestLogs,
+                fetchRequestLogs, onLogSearchInput, filterLogsByAccount, resetLogFilters, changeLogPage, openLogDetailModal, closeLogDetailModal, clearRequestLogs, extractedMediaUrls, isImageUrl, isVideoUrl, isAudioUrl,
 
                 // 模型测试 Playground
                 playgroundConfig, selectedTestModel, testPrompt, uploadedImages, testStatus, testStatusText, testOutputLog,

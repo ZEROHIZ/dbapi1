@@ -84,10 +84,15 @@ export function parseNewSseEvent(
     const errCode = rawResult?.error_code || rawResult?.code;
     const errMsg = rawResult?.error_msg || rawResult?.message || rawResult?.msg;
     if (eventName === "STREAM_ERROR" || (errCode && errCode !== 0)) {
+        const extra = rawResult && typeof rawResult === "object"
+            ? _.omit(rawResult, ["error_code", "error_msg", "code", "message", "msg"])
+            : {};
+        const extraSuffix = Object.keys(extra).length > 0 ? ` | detail=${JSON.stringify(extra)}` : "";
+        const baseMsg = errMsg ? `${errCode || ""}-${errMsg}` : "触发频率限制或人机验证";
         return {
             error: {
                 code: errCode,
-                message: errMsg ? `${errCode || ""}-${errMsg}` : "触发频率限制或人机验证",
+                message: `${baseMsg}${extraSuffix}`,
             },
             imageUrls: [],
         };

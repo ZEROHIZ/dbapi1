@@ -145,6 +145,8 @@ class ModelManager {
 
     public async addOrUpdateModel(config: ModelConfig, mergeProviders: boolean = true) {
         const index = this.models.findIndex(m => m.id === config.id);
+        const prevOwnedBy = index !== -1 ? (this.models[index].owned_by || "") : "";
+
         if (index !== -1) {
             const existing = this.models[index];
             if (mergeProviders) {
@@ -157,32 +159,79 @@ class ModelManager {
                     ].filter(p => p.length > 0);
                     newOwnedBy = [...new Set(providers)].join(', ');
                 }
-                this.models[index] = { 
-                    ...existing, 
-                    owned_by: newOwnedBy 
+                this.models[index] = {
+                    ...existing,
+                    owned_by: newOwnedBy
                 };
             } else {
                 // 手动修改覆盖模式（如后台模型管理保存）
-                this.models[index] = { 
-                    ...existing, 
-                    ...config 
+                this.models[index] = {
+                    ...existing,
+                    ...config
                 };
             }
         } else {
             this.models.push(config);
         }
         await this.saveModels();
-        // 触发双向同步：更新账号的支持模型列表
-        import("./account-manager.ts").then(m => {
-            m.default.syncAccountModelsWithModelProviders();
-        }).catch(err => {
-            logger.error("[ModelManager] 触发账号模型同步失败:", err);
-        });
+
+        // 仅在后台“模型管理”手动编辑时，按 owned_by 差异增量同步到对应渠道的账号，避免反向覆盖渠道删减的模型
+        if (!mergeProviders) {
+            const nextOwnedBy = (this.models.find(m => m.id === config.id)?.owned_by || "");
+            const parseProviders = (s: string) => s.split(/[,，]/).map(p => p.trim()).filter(Boolean);
+            const prevList = parseProviders(prevOwnedBy);
+            const nextList = parseProviders(nextOwnedBy);
+            const prevLower = new Set(prevList.map(p => p.toLowerCase()));
+            const nextLower = new Set(nextList.map(p => p.toLowerCase()));
+            const addedProviders = nextList.filter(p => !prevLower.has(p.toLowerCase()));
+            const removedProviders = prevList.filter(p => !nextLower.has(p.toLowerCase()));
+
+            if (addedProviders.length > 0 || removedProviders.length > 0) {
+                import("./account-manager.ts").then(m => {
+                    m.default.applyModelProviderDiff(config.id, addedProviders, removedProviders);
+                }).catch(err => {
+                    logger.error("[ModelManager] 触发账号模型差异同步失败:", err);
+                });
+            }
+        }
     }
 
     public async deleteModel(id: string) {
         this.models = this.models.filter(m => m.id !== id);
         await this.saveModels();
+        import("./account-manager.ts").then(m => {
+            m.default.removeModelFromAllAccounts(id);
+        }).catch(err => {
+            logger.error("[ModelManager] 清理账号已删除模型失败:", err);
+        });
+    }
+
+    /**
+     * 从指定模型列表中移除特定的提供者名称（用于渠道编辑页删除支持模型时联动清理）
+     */
+    public async removeProviderFromModels(modelIds: string[], providerName: string) {
+        if (!providerName || !modelIds || modelIds.length === 0) return;
+        let modified = false;
+        const targetProvider = providerName.toLowerCase();
+        const targetModelSet = new Set(modelIds.map(m => m.trim()));
+
+        this.models.forEach(model => {
+            if (!model.owned_by) return;
+            if (!targetModelSet.has(model.id) && (!model.backendModel || !targetModelSet.has(model.backendModel))) {
+                return;
+            }
+            const providers = model.owned_by.split(/[,，]/).map(p => p.trim()).filter(Boolean);
+            const filtered = providers.filter(p => p.toLowerCase() !== targetProvider);
+            if (filtered.length !== providers.length) {
+                model.owned_by = filtered.join(', ');
+                modified = true;
+            }
+        });
+
+        if (modified) {
+            await this.saveModels();
+            logger.info(`[ModelManager] 已从模型 [${modelIds.join(", ")}] 中移除提供者: ${providerName}`);
+        }
     }
 
     /**

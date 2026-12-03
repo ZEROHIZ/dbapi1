@@ -21,6 +21,7 @@ import JimengModelManager from "@/lib/jimeng-model-manager.ts";
 import requestLogger from "@/lib/request-logger.ts";
 import logger from "@/lib/logger.ts";
 import { resolveRouteAuth } from "@/lib/route-executor.ts";
+import { computeRateLimitBackoffMs, isRateLimitError } from "@/lib/scheduler.ts";
 
 function isMiaoxiangModel(model?: string, accountId?: string): boolean {
     if (!model) return false;
@@ -31,14 +32,19 @@ function isMiaoxiangModel(model?: string, accountId?: string): boolean {
     return miaoxiangmusic.MIAOXIANG_MODELS.some(m => m.modelName.toLowerCase().replace(/\s+/g, "") === normalized);
 }
 
-async function acquireAccountByAuth(authHeader: string, type: RequestType, model?: string): Promise<{ account: any; pooled: boolean }> {
+async function acquireAccountByAuth(
+    authHeader: string,
+    type: RequestType,
+    model?: string,
+    excludeAccountIds?: Set<string>
+): Promise<{ account: any; pooled: boolean }> {
     const auth = resolveRouteAuth(authHeader);
     if (!auth.ok) {
         throw new Error((auth.response.body as any)?.msg || "Unauthorized");
     }
     if (auth.isPooled) {
         return {
-            account: await AccountManager.acquireToken(type, model),
+            account: await AccountManager.acquireToken(type, model, excludeAccountIds),
             pooled: true
         };
     }
@@ -56,20 +62,38 @@ function getAssistantId(account: any, model?: string) {
 
 function shouldRetryGeneration(err: any) {
     const text = [err?.message, err?.stack, String(err || "")].filter(Boolean).join("\n");
-    return text.includes("RETRY_GENERATION_EMPTY") || text.includes("RETRY_GENERATION_LIMIT");
+    return (
+        text.includes("RETRY_GENERATION_EMPTY") ||
+        text.includes("RETRY_GENERATION_LIMIT") ||
+        isRateLimitError(err)
+    );
 }
 
-async function runWithRetries(executor: () => Promise<any>, maxRetries = 3) {
+async function runWithRetries(
+    executor: (excludeAccountIds: Set<string>) => Promise<any>,
+    maxRetries = 3
+) {
+    const excludeAccountIds = new Set<string>();
     let lastError: any;
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
-            return await executor();
+            return await executor(excludeAccountIds);
         } catch (err: any) {
-            lastError = err;
+            // 若排除账号后 acquireToken 报无其他可用号，保留真实业务错误返回
+            const finalErr = lastError && attempt > 1 && err?.errcode === -429 ? lastError : err;
+            lastError = finalErr;
+            if (err?.errcode === -429 && attempt > 1) {
+                break;
+            }
             if (attempt < maxRetries && shouldRetryGeneration(err)) {
+                if (isRateLimitError(err)) {
+                    const backoffMs = computeRateLimitBackoffMs(attempt);
+                    logger.warn(`[AsyncMedia] 触发限流/风控重试 (第 ${attempt}/${maxRetries} 次)，退避 ${backoffMs}ms 后换号`);
+                    await new Promise((resolve) => setTimeout(resolve, backoffMs));
+                }
                 continue;
             }
-            throw err;
+            throw finalErr;
         }
     }
     throw lastError;
@@ -174,9 +198,9 @@ export default {
             });
 
             const task = await mediaTaskManager.createTask("image", body, async () => {
-                return runWithRetries(async () => {
+                return runWithRetries(async (excludeAccountIds) => {
                     const authHeader = request.headers.authorization || "";
-                    const { account, pooled } = await acquireAccountByAuth(authHeader, "image", body.model);
+                    const { account, pooled } = await acquireAccountByAuth(authHeader, "image", body.model, excludeAccountIds);
                     const matchedAccount = (!pooled && typeof account !== 'string') ? account : null;
                     const accountDisplay = AccountManager.getAccountDisplayName(matchedAccount?.id || account?.id || "") || (account?.name || (pooled ? "公共渠道池" : "自选渠道"));
                     try {
@@ -222,9 +246,16 @@ export default {
                             responseData: { error: err.message || String(err) }
                         }).catch(() => {});
 
+                        if (pooled && account?.id && (isRateLimitError(err) || err?.message?.includes("RETRY_GENERATION_EMPTY"))) {
+                            excludeAccountIds.add(account.id);
+                            if (isRateLimitError(err)) {
+                                await AccountManager.markAccountRateLimited(account.id, 90_000, err?.message || "710022004-rate limited");
+                            }
+                        }
                         if (err.message && (err.message.includes("RETRY_GENERATION_LIMIT") || err.message.includes("生成次数已经达到上限"))) {
                             const targetAccount = pooled ? account : matchedAccount;
                             if (targetAccount) {
+                                if (pooled && targetAccount.id) excludeAccountIds.add(targetAccount.id);
                                 targetAccount.usageImage = targetAccount.limitImage > 0 ? targetAccount.limitImage : 99999;
                                 await AccountManager.saveAccounts();
                                 logger.warn(`[API] 账号 [${targetAccount.name}] 达到图片生成次数上限，已更新用量并保存`);
@@ -304,9 +335,9 @@ export default {
             });
 
             const task = await mediaTaskManager.createTask("video", body, async () => {
-                return runWithRetries(async () => {
+                return runWithRetries(async (excludeAccountIds) => {
                     const authHeader = request.headers.authorization || "";
-                    const { account, pooled } = await acquireAccountByAuth(authHeader, "video", routeModel);
+                    const { account, pooled } = await acquireAccountByAuth(authHeader, "video", routeModel, excludeAccountIds);
                     const matchedAccount = (!pooled && typeof account !== 'string') ? account : null;
                     const accountDisplay = AccountManager.getAccountDisplayName(matchedAccount?.id || account?.id || "") || (account?.name || (pooled ? "公共渠道池" : "自选渠道"));
                     try {
@@ -353,9 +384,16 @@ export default {
                             responseData: { error: err.message || String(err) }
                         }).catch(() => {});
 
+                        if (pooled && account?.id && (isRateLimitError(err) || err?.message?.includes("RETRY_GENERATION_EMPTY"))) {
+                            excludeAccountIds.add(account.id);
+                            if (isRateLimitError(err)) {
+                                await AccountManager.markAccountRateLimited(account.id, 90_000, err?.message || "710022004-rate limited");
+                            }
+                        }
                         if (err.message && (err.message.includes("RETRY_GENERATION_LIMIT") || err.message.includes("生成次数已经达到上限"))) {
                             const targetAccount = pooled ? account : matchedAccount;
                             if (targetAccount) {
+                                if (pooled && targetAccount.id) excludeAccountIds.add(targetAccount.id);
                                 targetAccount.usageVideo = targetAccount.limitVideo > 0 ? targetAccount.limitVideo : 99999;
                                 await AccountManager.saveAccounts();
                                 logger.warn(`[API] 账号 [${targetAccount.name}] 达到视频生成次数上限，已更新用量并保存`);
@@ -437,9 +475,9 @@ export default {
             });
 
             const task = await mediaTaskManager.createTask("music", body, async () => {
-                return runWithRetries(async () => {
+                return runWithRetries(async (excludeAccountIds) => {
                     const authHeader = request.headers.authorization || "";
-                    const { account, pooled } = await acquireAccountByAuth(authHeader, "music", model);
+                    const { account, pooled } = await acquireAccountByAuth(authHeader, "music", model, excludeAccountIds);
                     const matchedAccount = (!pooled && typeof account !== 'string') ? account : null;
                     const accountDisplay = AccountManager.getAccountDisplayName(matchedAccount?.id || account?.id || "") || (account?.name || (pooled ? "公共渠道池" : "自选渠道"));
                     try {
@@ -484,9 +522,16 @@ export default {
                             responseData: { error: err.message || String(err) }
                         }).catch(() => {});
 
+                        if (pooled && account?.id && (isRateLimitError(err) || err?.message?.includes("RETRY_GENERATION_EMPTY"))) {
+                            excludeAccountIds.add(account.id);
+                            if (isRateLimitError(err)) {
+                                await AccountManager.markAccountRateLimited(account.id, 90_000, err?.message || "710022004-rate limited");
+                            }
+                        }
                         if (err.message && (err.message.includes("RETRY_GENERATION_LIMIT") || err.message.includes("生成次数已经达到上限"))) {
                             const targetAccount = pooled ? account : matchedAccount;
                             if (targetAccount) {
+                                if (pooled && targetAccount.id) excludeAccountIds.add(targetAccount.id);
                                 targetAccount.usageMusic = targetAccount.limitMusic > 0 ? targetAccount.limitMusic : 99999;
                                 await AccountManager.saveAccounts();
                                 logger.warn(`[API] 账号 [${targetAccount.name}] 达到音乐生成次数上限，已更新用量并保存`);

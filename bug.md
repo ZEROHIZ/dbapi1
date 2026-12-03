@@ -1875,3 +1875,32 @@ if errorlevel 1 goto :fail
    - 将 `src/doubao/client.ts` 中的 `DOUBAO_PC_VERSION` 同步至 `"3.48.1"`，在 `src/lib/model-manager.ts` 中补齐 `Seedream 5.0 Pro`。
 3. **补充单元测试**：
    - 新增 `tests/unit/image-protocol.test.ts`，覆盖 `buildImageTextBlockText`、`buildImageAbilityParam`、`normalizeImageRatio` 与 `resolveDoubaoImageModel`。
+
+
+---
+
+## Bug #62: 限流重试无退避撞墙、编辑渠道支持模型无法删除及动态轮询跳号 (Rate-Limit Backoff, Channel Model Sync & LRU Scheduler)
+
+**日期**：2026-12-03
+
+### 问题描述
+1. **710022004 限流未退避换号直接报 500**：账号触发豆包上游 `710022004-rate limited` 时，同步接口 0ms 连打 3 次瞬间全部撞在同一波风控上，异步 `/async` 接口则完全漏判该错误不重试，且被限流账号仅走默认 10s 冷却即回池。
+2. **编辑渠道「支持模型」点击 `×` 删除并保存后复活**：在渠道管理弹窗移除支持模型点击「更新渠道」后，重新打开弹窗被删除的模型仍在。
+3. **轮询调度易连抽热号**：基于动态过滤数组下标取模的轮询会在账号忙碌/冷却变动时跳号，且跨请求类型共用下标导致刚冷却结束的热号被连续选中。
+
+### 根本原因
+1. `route-executor.ts` 未识别 `710022004` / `rate limited` 并施加退避延迟与排除列表，`media.ts` 的 `shouldRetryGeneration` 未包含限流错误判定。
+2. `ModelManager.addOrUpdateModel` 每次保存都会异步调用 `AccountManager.syncAccountModelsWithModelProviders()` 全量覆写所有账号的 `models`，且 `AccountManager.updateAccount` 在渠道删减模型时未从 `ModelManager` 移除对应 `owned_by` 提供者，也未同步同名渠道下其他 Key。
+3. `AccountManager.tryGetAvailableAccount` 依赖 `lastRoundRobinIndex % topWeightAccounts.length`，忽略了 `lastUsed` 时间戳，且高权重层完全饿死低权重层。
+
+### 修复方案
+1. **新增纯逻辑调度与限流模块 `src/lib/scheduler.ts`**：
+   - 提供 `isRateLimitError`、`computeRateLimitBackoffMs`（`1.5s -> 3s -> 5s`）、`selectAccountLruWeighted`（`(now - lastUsed) * weight`）及 `parseModelList` / `diffModelLists`。
+2. **限流退避换号与短时冷却**：
+   - 在 `AccountManager` 新增 `markAccountRateLimited`（默认挂起 `90s` 冷却），`acquireToken` 支持 `excludeAccountIds` 排除本轮已失败账号并在全部排除时立即拒绝避免死等队列。
+   - 在 `route-executor.ts` 与 `media.ts` 中统一接入限流退避换号重试。
+3. **修复渠道支持模型双向联动**：
+   - `AccountManager.updateAccount` 在 `updates.models !== undefined` 时，按同名渠道联动更新所有非浏览器账号的 `models`，同步新增模型并调用 `ModelManager.removeProviderFromModels` 清理被删模型上的提供者关联。
+   - 移除 `ModelManager.addOrUpdateModel` 的全量反向覆写，改为后台手动编辑模型时按 `owned_by` 差异增量调用 `AccountManager.applyModelProviderDiff`，删除模型时调用 `removeModelFromAllAccounts`。
+4. **补充单元测试**：
+   - 新增 `tests/unit/scheduler.test.ts`，覆盖 LRU+加权选号、限流识别/退避与模型列表差异对比。

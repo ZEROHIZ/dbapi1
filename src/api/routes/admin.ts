@@ -183,13 +183,14 @@ export default {
             return new SuccessfulBody(BrowserProfileManager.getStoredFingerprintDetails(currentAccount));
         }),
         '/admin/request-logs': withAuth(async (req: any) => {
-            const { page, pageSize, keyword, action, status } = req.query || {};
+            const { page, pageSize, keyword, action, status, account } = req.query || {};
             const result = requestLogger.getLogs({
                 page: page ? parseInt(page as string) : 1,
                 pageSize: pageSize ? parseInt(pageSize as string) : 20,
                 keyword: keyword as string,
                 action: action as string,
-                status: status as string
+                status: status as string,
+                account: account as string
             });
             return new SuccessfulBody(result);
         }),

@@ -1,8 +1,8 @@
 <!-- 
   文件职责：结构化 API 请求日志页面模板 (request-logs.html)
   核心职责：
-    1. 呈现 Flow2API 同款请求日志表格，展示操作、Token渠道、状态、进度、状态码、摘要、耗时及时间；
-    2. 提供右上角一键清空与数据刷新控制；
+    1. 呈现请求日志表格，支持按 Token/渠道、操作类型、状态及关键词即时筛选，并统计成功/失败/限流次数；
+    2. 提供右上角一键清空、数据刷新控制及点击表格内渠道一键过滤；
     3. 弹窗展现格式化请求数据 (Payload JSON)、结果摘要提示框、媒体生成预览与基本信息网格。
 -->
 <div v-if="activePage === 'request-logs'" class="space-y-6">
@@ -31,25 +31,42 @@
     <!-- 过滤器条 -->
     <div class="glass-card p-4 flex flex-col md:flex-row gap-4 justify-between items-center text-xs">
         <div class="flex flex-wrap items-center gap-3 w-full md:w-auto">
-            <div class="relative flex-1 md:w-64">
-                <input v-model="logSearchQuery" type="text" placeholder="搜索模型、Token邮箱、摘要..." class="input-field py-2 text-xs">
+            <div class="relative flex-1 md:w-56">
+                <input v-model="logSearchQuery" @input="onLogSearchInput" @keydown.enter="fetchRequestLogs(1)" type="text" placeholder="搜索模型、Token备注、摘要..." class="input-field py-2 text-xs">
             </div>
-            <select v-model="logActionFilter" class="input-field py-2 text-xs md:w-36">
+            <select v-model="logAccountFilter" @change="fetchRequestLogs(1)" class="input-field py-2 text-xs md:w-48">
+                <option value="all">所有 Token / 渠道</option>
+                <option v-for="opt in logAccountOptions" :key="opt.value" :value="opt.value">
+                    {{ opt.label }} ({{ opt.count }})
+                </option>
+            </select>
+            <select v-model="logActionFilter" @change="fetchRequestLogs(1)" class="input-field py-2 text-xs md:w-36">
                 <option value="all">所有操作类型</option>
                 <option value="generate_image">生图 (Image)</option>
                 <option value="generate_video">视频 (Video)</option>
                 <option value="generate_music">音乐 (Music)</option>
                 <option value="chat">对话 (Chat)</option>
             </select>
-            <select v-model="logStatusFilter" class="input-field py-2 text-xs md:w-32">
+            <select v-model="logStatusFilter" @change="fetchRequestLogs(1)" class="input-field py-2 text-xs md:w-32">
                 <option value="all">所有状态</option>
                 <option value="running">进行中 (Running)</option>
                 <option value="completed">已完成 (200)</option>
                 <option value="failed">失败 (Error)</option>
             </select>
+            <button v-if="logAccountFilter !== 'all' || logActionFilter !== 'all' || logStatusFilter !== 'all' || logSearchQuery" @click="resetLogFilters" class="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 transition-colors whitespace-nowrap">
+                重置筛选
+            </button>
         </div>
-        <div class="text-slate-400 text-xs whitespace-nowrap">
-            共 <span class="font-bold text-primary">{{ requestLogsPagination.total || 0 }}</span> 条记录
+        <div class="flex items-center gap-3 text-slate-400 text-xs whitespace-nowrap">
+            <span>
+                成功 <span class="font-bold text-emerald-500">{{ logFilteredStats.completed || 0 }}</span>
+                · 失败 <span class="font-bold text-rose-500">{{ logFilteredStats.failed || 0 }}</span>
+                <template v-if="logFilteredStats.rateLimited > 0">
+                    （限流 <span class="font-bold text-amber-500">{{ logFilteredStats.rateLimited }}</span>）
+                </template>
+            </span>
+            <span class="text-slate-300 dark:text-slate-700">|</span>
+            <span>共 <span class="font-bold text-primary">{{ requestLogsPagination.total || 0 }}</span> 条记录</span>
         </div>
     </div>
 
@@ -81,7 +98,9 @@
                             {{ log.action }}
                         </td>
                         <td class="p-4 text-primary font-medium">
-                            {{ log.tokenSummary || '未知' }}
+                            <button @click="filterLogsByAccount(log)" class="hover:underline text-left cursor-pointer" title="点击筛选此 Token / 渠道">
+                                {{ log.tokenSummary || '未知' }}
+                            </button>
                         </td>
                         <td class="p-4">
                             <span :class="{
