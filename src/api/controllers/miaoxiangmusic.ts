@@ -20,31 +20,15 @@ import util from "@/lib/util.ts";
 import { logRequest } from "@/lib/debug-logger.ts";
 import TokenCounter from "@/lib/token-counter.ts";
 import systemConfig from "@/lib/configs/system-config.ts";
+import ModelManager from "@/lib/model-manager.ts";
+import {
+    MIAOXIANG_MODELS,
+    MiaoxiangModelSpec,
+    resolveMiaoxiangModelSpec,
+} from "@/doubao/miaoxiang-models.ts";
 import { MusicItem } from "./music.ts";
 
-export interface MiaoxiangModelSpec {
-    modelName: string;
-    modelType: number;
-    supportBGM: boolean;
-    modelVersion?: string;
-}
-
-/**
- * 妙响模型映射表（基于 tests/数据/妙想模型.json）
- * 纯音乐 BGM 模型限定为 3 个：Sway i5.0 (8)、SeedMusic i4.0 (3)、TemPolor i3.5 (6)
- */
-export const MIAOXIANG_MODELS: MiaoxiangModelSpec[] = [
-    { modelName: "Sway i5.0", modelType: 8, supportBGM: true, modelVersion: "V5" },
-    { modelName: "SeedMusic i4.0", modelType: 3, supportBGM: true, modelVersion: "v5.0" },
-    { modelName: "TemPolor i3.5", modelType: 6, supportBGM: true, modelVersion: "TemPolor i3.5" },
-    { modelName: "Sodance v2.0", modelType: 9, supportBGM: false, modelVersion: "v2.0" },
-    { modelName: "MiniMax v2.6", modelType: 10, supportBGM: false, modelVersion: "music-2.6" },
-    { modelName: "TemPolor v4.1a", modelType: 5, supportBGM: false, modelVersion: "TemPolor v4.1a" },
-    { modelName: "音潮 v3.0", modelType: 1, supportBGM: false, modelVersion: "v3.0" },
-    { modelName: "SeedMusic v4.3+", modelType: 2, supportBGM: false, modelVersion: "v4.3" },
-    { modelName: "TemPolor v4.0", modelType: 4, supportBGM: false, modelVersion: "TemPolor v4.0" },
-    { modelName: "Sway v5.5", modelType: 7, supportBGM: false, modelVersion: "V5_5" }
-];
+export { MIAOXIANG_MODELS, MiaoxiangModelSpec };
 
 interface AccountContext {
     token: string;
@@ -110,21 +94,11 @@ function generateCookie(refreshToken: string) {
 }
 
 /**
- * 匹配妙响模型 Spec
- * 若未传入、或为 doubao-music / default 等非妙响专属名字，则默认映射至 Sway i5.0 (ModelType 8)
+ * 匹配妙响模型 Spec：优先从后台 ModelManager 读取 defaultParams.studioCreationModel / supportBGM，未配置时回退内置映射表
  */
 export function findMiaoxiangModel(modelName?: string): MiaoxiangModelSpec {
-    if (!modelName || modelName === "doubao-music" || modelName === "default") {
-        return MIAOXIANG_MODELS[0]; // 默认 Sway i5.0
-    }
-
-    const normalized = modelName.trim().toLowerCase();
-    const matched = MIAOXIANG_MODELS.find(m => 
-        m.modelName.toLowerCase() === normalized || 
-        m.modelName.replace(/\s+/g, "").toLowerCase() === normalized.replace(/\s+/g, "")
-    );
-
-    return matched || MIAOXIANG_MODELS[0];
+    const modelConfig = modelName ? ModelManager.getModelConfig(modelName) : undefined;
+    return resolveMiaoxiangModelSpec(modelName, modelConfig);
 }
 
 async function request(method: string, uri: string, context: AccountContext, options: AxiosRequestConfig = {}) {

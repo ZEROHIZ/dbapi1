@@ -6,6 +6,7 @@
 import fs from "fs-extra";
 import path from "path";
 import logger from "./logger.ts";
+import { MIAOXIANG_MODELS } from "../doubao/miaoxiang-models.ts";
 
 const DATA_DIR = path.join(process.cwd(), "data");
 const MODELS_FILE = path.join(DATA_DIR, "models.json");
@@ -20,18 +21,18 @@ export interface ModelConfig {
     enabled: boolean;
 }
 
-export const DEFAULT_MIAOXIANG_MODELS: ModelConfig[] = [
-    { id: "Sway i5.0", object: "model", owned_by: "douyin-miaoxiang", backendModel: "Sway i5.0", type: "music", enabled: true },
-    { id: "SeedMusic i4.0", object: "model", owned_by: "douyin-miaoxiang", backendModel: "SeedMusic i4.0", type: "music", enabled: true },
-    { id: "TemPolor i3.5", object: "model", owned_by: "douyin-miaoxiang", backendModel: "TemPolor i3.5", type: "music", enabled: true },
-    { id: "Sodance v2.0", object: "model", owned_by: "douyin-miaoxiang", backendModel: "Sodance v2.0", type: "music", enabled: true },
-    { id: "MiniMax v2.6", object: "model", owned_by: "douyin-miaoxiang", backendModel: "MiniMax v2.6", type: "music", enabled: true },
-    { id: "TemPolor v4.1a", object: "model", owned_by: "douyin-miaoxiang", backendModel: "TemPolor v4.1a", type: "music", enabled: true },
-    { id: "音潮 v3.0", object: "model", owned_by: "douyin-miaoxiang", backendModel: "音潮 v3.0", type: "music", enabled: true },
-    { id: "SeedMusic v4.3+", object: "model", owned_by: "douyin-miaoxiang", backendModel: "SeedMusic v4.3+", type: "music", enabled: true },
-    { id: "TemPolor v4.0", object: "model", owned_by: "douyin-miaoxiang", backendModel: "TemPolor v4.0", type: "music", enabled: true },
-    { id: "Sway v5.5", object: "model", owned_by: "douyin-miaoxiang", backendModel: "Sway v5.5", type: "music", enabled: true }
-];
+export const DEFAULT_MIAOXIANG_MODELS: ModelConfig[] = MIAOXIANG_MODELS.map((m) => ({
+    id: m.modelName,
+    object: "model",
+    owned_by: "douyin-miaoxiang",
+    backendModel: m.modelName,
+    type: "music",
+    defaultParams: {
+        studioCreationModel: m.modelType,
+        supportBGM: m.supportBGM,
+    },
+    enabled: true,
+}));
 
 class ModelManager {
     private models: ModelConfig[] = [];
@@ -61,11 +62,15 @@ class ModelManager {
                 ];
             }
 
-            // 自动补齐预置的抖音妙响模型与修正错误类型
+            // 自动补齐预置的抖音妙响模型（含 defaultParams.studioCreationModel）与修正错误类型
             let modified = false;
             for (const m of DEFAULT_MIAOXIANG_MODELS) {
-                if (!this.models.some(item => item.id === m.id)) {
+                const existing = this.models.find(item => item.id === m.id);
+                if (!existing) {
                     this.models.push(m);
+                    modified = true;
+                } else if (!existing.defaultParams || existing.defaultParams.studioCreationModel === undefined) {
+                    existing.defaultParams = { ...m.defaultParams, ...(existing.defaultParams || {}) };
                     modified = true;
                 }
             }

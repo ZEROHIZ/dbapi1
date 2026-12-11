@@ -1904,3 +1904,22 @@ if errorlevel 1 goto :fail
    - 移除 `ModelManager.addOrUpdateModel` 的全量反向覆写，改为后台手动编辑模型时按 `owned_by` 差异增量调用 `AccountManager.applyModelProviderDiff`，删除模型时调用 `removeModelFromAllAccounts`。
 4. **补充单元测试**：
    - 新增 `tests/unit/scheduler.test.ts`，覆盖 LRU+加权选号、限流识别/退避与模型列表差异对比。
+
+
+---
+
+## Bug #63: 妙响 9 号模型升级 Sodance v3.0 开放前端配置及浏览器 Cookie 更新未同步渠道 (Miaoxiang Dynamic Config & Browser-to-Channel Sync)
+
+**日期**：2026-12-11
+
+### 问题描述
+1. 抖音妙响 `StudioCreationModel: 9` 已升级为 `Sodance v3.0`，原映射硬编码在后端控制器无法在前端「模型管理」修改。
+2. 在「浏览器账号」点击「获取登录态」「同步 Cookie」或后台定时探活更新 `sessionid` 后，不会自动同步到「渠道管理」中对应的渠道账号；点击「添加到渠道」也会重复新建账号而非更新现有账号。
+
+### 修复方案
+1. **妙响模型编号开放前端配置**：
+   - 新增 [src/doubao/miaoxiang-models.ts](file:///d:/daima/doubao-free-api-master/src/doubao/miaoxiang-models.ts)，将内置 `9` 号更新为 `Sodance v3.0`（保留 `Sodance v2.0` 兼容别名），并优先读取 `ModelManager` 中的 `defaultParams.studioCreationModel` 与 `supportBGM`。
+   - 前端「模型管理」对 `music` 类型展示编号徽标及 `StudioCreationModel` / `BGM` 配置项；补充 [tests/unit/miaoxiang-models.test.ts](file:///d:/daima/doubao-free-api-master/tests/unit/miaoxiang-models.test.ts)。
+2. **浏览器账号与渠道账号双向联动**：
+   - 在 [src/lib/account-manager.ts](file:///d:/daima/doubao-free-api-master/src/lib/account-manager.ts) 新增 `syncBrowserAccountToLinkedChannels`，按 `sourceBrowserAccountId` 或同名同备注自动回写最新 `token`、`webId`、`deviceId`、`userId` 并清除限流冷却。
+   - 在 `admin.ts` 的 `/sync-state`、`/probe` 路由与定时探活中自动触发同步，前端点击「添加到渠道」时若已存在关联账号则执行更新而非重复创建。

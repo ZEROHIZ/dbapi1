@@ -567,7 +567,9 @@ preloadTemplates().then(() => {
                             browserAccounts.value[index] = data.data;
                         }
                     }
-                    showToast('登录态已获取', '已手动从浏览器档案读取 sessionid、存储与指纹摘要。', 'success');
+                    await fetchData();
+                    const synced = Number(data.data?.syncedChannelCount || 0);
+                    showToast('登录态已获取', synced > 0 ? `已更新 sessionid 并自动同步至 ${synced} 个关联渠道。` : '已手动从浏览器档案读取 sessionid、存储与指纹摘要。', 'success');
                 } catch (e) {
                     showToast('同步失败', e.message, 'error');
                 } finally {
@@ -612,7 +614,7 @@ preloadTemplates().then(() => {
                         defaultLimitImage = 0;
                         defaultLimitVideo = 0;
                         defaultLimitMusic = 100;
-                        defaultModels = 'Sway i5.0, SeedMusic i4.0, TemPolor i3.5, Sodance v2.0, MiniMax v2.6, TemPolor v4.1a, 音潮 v3.0, SeedMusic v4.3+, TemPolor v4.0, Sway v5.5';
+                        defaultModels = 'Sway i5.0, SeedMusic i4.0, TemPolor i3.5, Sodance v3.0, MiniMax v2.6, TemPolor v4.1a, 音潮 v3.0, SeedMusic v1.0 preview, TemPolor v4.0, Sway v5.5';
                     } else if (target.includes('jimeng') || target.includes('jianying') || name.includes('即梦') || remark.includes('即梦')) {
                         channelType = 'jimeng';
                         isChat = false;
@@ -628,18 +630,35 @@ preloadTemplates().then(() => {
                         defaultModels = 'doubao-pro-4k, doubao-lite-4k, doubao-image';
                     }
 
-                    const createRes = await fetch('/admin/accounts', {
-                        method: 'POST',
-                        headers: getHeaders(),
-                        body: JSON.stringify({
+                    const nextWebId = String(data.data?.webId || acc.webId || '').trim();
+                    const nextDeviceId = String(data.data?.deviceId || acc.deviceId || '').trim();
+                    const nextUserId = String(data.data?.userId || acc.userId || '').trim();
+                    const existingLinked = accounts.value.find(a =>
+                        a.sourceBrowserAccountId === acc.id ||
+                        ((a.name || '').trim() === (acc.name || '').trim() && (a.remark || '').trim() === (acc.remark || '').trim())
+                    );
+
+                    const endpoint = existingLinked ? `/admin/accounts/${existingLinked.id}` : '/admin/accounts';
+                    const bodyPayload = existingLinked
+                        ? {
+                            token: sessionid,
+                            webId: nextWebId,
+                            deviceId: nextDeviceId,
+                            userId: nextUserId,
+                            sourceBrowserAccountId: acc.id,
+                            cooldownUntil: 0,
+                            cooldownReason: ''
+                        }
+                        : {
                             type: channelType,
                             name: acc.name || '',
                             token: sessionid,
                             remark: acc.remark || '',
+                            sourceBrowserAccountId: acc.id,
                             weight: 1,
-                            webId: String(data.data?.webId || acc.webId || '').trim(),
-                            deviceId: String(data.data?.deviceId || acc.deviceId || '').trim(),
-                            userId: String(data.data?.userId || acc.userId || '').trim(),
+                            webId: nextWebId,
+                            deviceId: nextDeviceId,
+                            userId: nextUserId,
                             limitChat: Number(acc.limitChat ?? defaultLimitChat),
                             limitImage: Number(acc.limitImage ?? defaultLimitImage),
                             limitVideo: Number(acc.limitVideo ?? defaultLimitVideo),
@@ -651,11 +670,16 @@ preloadTemplates().then(() => {
                             skipHealthCheck: false,
                             models: defaultModels,
                             mergePolicy: 'merge'
-                        })
+                        };
+
+                    const createRes = await fetch(endpoint, {
+                        method: 'POST',
+                        headers: getHeaders(),
+                        body: JSON.stringify(bodyPayload)
                     });
                     const createData = await createRes.json();
-                    if (!createRes.ok) throw new Error(createData.msg || '添加渠道失败');
-                    showToast('添加成功', `已将 ${acc.name || '浏览器账号'} 成功添加到 [${channelType}] 渠道`, 'success');
+                    if (!createRes.ok) throw new Error(createData.msg || (existingLinked ? '更新渠道失败' : '添加渠道失败'));
+                    showToast(existingLinked ? '更新成功' : '添加成功', existingLinked ? `已将最新 sessionid 同步更新到渠道 [${existingLinked.name}]` : `已将 ${acc.name || '浏览器账号'} 成功添加到 [${channelType}] 渠道`, 'success');
                     await fetchData();
                 } catch (e) {
                     showToast('操作失败', e.message, 'error');
@@ -685,7 +709,10 @@ preloadTemplates().then(() => {
                         const index = browserAccounts.value.findIndex(a => a.id === acc.id);
                         if (index !== -1) browserAccounts.value[index] = data.data;
                     }
-                    showToast('探活完成', data.data?.lastProbeResult?.responseSummary || (data.data?.lastProbeResult?.isLoginLikely ? 'chat 探活正常。' : 'chat 探活未通过，请查看结果摘要。'), 'success');
+                    await fetchData();
+                    const synced = Number(data.data?.syncedChannelCount || 0);
+                    const baseMsg = data.data?.lastProbeResult?.responseSummary || (data.data?.lastProbeResult?.isLoginLikely ? 'chat 探活正常。' : 'chat 探活未通过，请查看结果摘要。');
+                    showToast('探活完成', synced > 0 ? `${baseMsg}（已自动同步至 ${synced} 个关联渠道）` : baseMsg, 'success');
                 } catch (e) {
                     showToast('探活失败', e.message, 'error');
                 } finally {
@@ -800,7 +827,8 @@ preloadTemplates().then(() => {
             const modelModal = ref({ show: false, isEdit: false, isJimeng: false });
             const currentModel = ref({ 
                 id: '', backendModel: '', type: 'chat', owned_by: '', enabled: true, object: 'model',
-                description: '', mappings: { cn: '', us: '', asia: '' }
+                description: '', mappings: { cn: '', us: '', asia: '' },
+                defaultParams: { studioCreationModel: '', supportBGM: false }
             });
             const originalModelId = ref('');
 
@@ -914,14 +942,20 @@ preloadTemplates().then(() => {
                 if (m) {
                     currentModel.value = { 
                         ...m, 
-                        mappings: m.mappings ? { ...m.mappings } : { cn: '', us: '', asia: '' } 
+                        mappings: m.mappings ? { ...m.mappings } : { cn: '', us: '', asia: '' },
+                        defaultParams: {
+                            studioCreationModel: m.defaultParams?.studioCreationModel ?? '',
+                            supportBGM: Boolean(m.defaultParams?.supportBGM)
+                        }
                     };
                 } else {
+                    const isMiaoxiangTab = modelProviderFilter.value === 'miaoxiang';
                     currentModel.value = { 
-                        id: '', backendModel: '', type: isJimeng ? 'image' : 'chat', 
-                        owned_by: isJimeng ? '即梦' : (modelProviderFilter.value !== 'all' ? modelProviderFilter.value : 'doubao'), 
+                        id: '', backendModel: '', type: isJimeng ? 'image' : (isMiaoxiangTab ? 'music' : 'chat'), 
+                        owned_by: isJimeng ? '即梦' : (isMiaoxiangTab ? 'douyin-miaoxiang' : (modelProviderFilter.value !== 'all' ? modelProviderFilter.value : 'doubao')), 
                         enabled: true, object: 'model', description: '',
-                        mappings: { cn: '', us: '', asia: '' }
+                        mappings: { cn: '', us: '', asia: '' },
+                        defaultParams: { studioCreationModel: '', supportBGM: false }
                     };
                 }
                 refreshIcons();
@@ -934,10 +968,23 @@ preloadTemplates().then(() => {
                         ? `/admin/jimeng-models${modelModal.value.isEdit && originalModelId.value ? '?oldId=' + encodeURIComponent(originalModelId.value) : ''}`
                         : `/admin/models${modelModal.value.isEdit && originalModelId.value ? '?oldId=' + encodeURIComponent(originalModelId.value) : ''}`;
                     
+                    const payload = { ...currentModel.value };
+                    if (!isJimeng) {
+                        const rawModelNum = Number(payload.defaultParams?.studioCreationModel);
+                        if (payload.type === 'music' && Number.isInteger(rawModelNum) && rawModelNum > 0) {
+                            payload.defaultParams = {
+                                studioCreationModel: rawModelNum,
+                                supportBGM: Boolean(payload.defaultParams?.supportBGM)
+                            };
+                        } else {
+                            delete payload.defaultParams;
+                        }
+                    }
+
                     const res = await fetch(url, {
                         method: 'POST',
                         headers: getHeaders(),
-                        body: JSON.stringify(currentModel.value)
+                        body: JSON.stringify(payload)
                     });
                     if (res.ok) {
                         showToast('保存成功', '模型配置已更新。', 'success');

@@ -81,6 +81,9 @@
                                     <span v-if="m.mappings?.asia" class="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[10px]" title="亚洲区映射">ASIA: {{ m.mappings.asia }}</span>
                                 </div>
                                 <span v-else class="text-sm font-mono font-medium">{{ m.backendModel || '(同名)' }}</span>
+                                <span v-if="m.type === 'music' && m.defaultParams?.studioCreationModel" class="px-2 py-0.5 rounded bg-purple-500/10 text-purple-500 font-mono text-[10px]" title="抖音妙响 StudioCreationModel 映射编号">
+                                    #{{ m.defaultParams.studioCreationModel }} · {{ m.defaultParams.supportBGM ? 'BGM' : '歌曲' }}
+                                </span>
                             </div>
                         </td>
                         <td class="px-6 py-4 text-right">
@@ -142,6 +145,20 @@
                             <option value="video">🎬 视频 (Video)</option>
                             <option value="music">🎵 音乐 (Music)</option>
                         </select>
+                    </div>
+                </div>
+
+                <div v-if="currentModel.type === 'music'" class="grid grid-cols-2 gap-4 p-4 bg-purple-500/5 border border-purple-500/20 rounded-2xl">
+                    <div class="space-y-1.5">
+                        <label class="text-xs font-bold text-slate-400 uppercase tracking-wider">妙响模型编号 (StudioCreationModel)</label>
+                        <input v-model="currentModel.defaultParams.studioCreationModel" type="number" min="1" placeholder="留空按名称匹配，如 9" class="input-field font-mono text-xs">
+                    </div>
+                    <div class="flex items-center gap-3 pt-5">
+                        <input type="checkbox" v-model="currentModel.defaultParams.supportBGM" class="w-4 h-4 rounded border-slate-300 text-primary">
+                        <div>
+                            <div class="text-xs font-bold">纯音乐模式 (BGM)</div>
+                            <div class="text-[10px] text-slate-500">勾选=纯音乐，不勾选=人声歌曲</div>
+                        </div>
                     </div>
                 </div>
 

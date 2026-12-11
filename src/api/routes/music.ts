@@ -10,16 +10,16 @@ import Response from "@/lib/response/Response.ts";
 import music from "@/api/controllers/music.ts";
 import miaoxiangmusic from "@/api/controllers/miaoxiangmusic.ts";
 import AccountManager from "@/lib/account-manager.ts";
+import ModelManager from "@/lib/model-manager.ts";
 import requestLogger from "@/lib/request-logger.ts";
+import { isMiaoxiangModelConfig } from "@/doubao/miaoxiang-models.ts";
 import { attachStreamLifecycle, executeWithAccountRetry, resolveRouteAuth } from "@/lib/route-executor.ts";
 
 function isMiaoxiangModel(model?: string, accountId?: string): boolean {
     if (!model) return false;
     const resolved = AccountManager.getMappedModel(accountId || "", model) || model;
-    if (resolved === "doubao-music" || resolved === "default") return false;
-    if (resolved.includes("miaoxiang")) return true;
-    const normalized = resolved.trim().toLowerCase().replace(/\s+/g, "");
-    return miaoxiangmusic.MIAOXIANG_MODELS.some(m => m.modelName.toLowerCase().replace(/\s+/g, "") === normalized);
+    const modelConfig = ModelManager.getModelConfig(model) || ModelManager.getModelConfig(resolved);
+    return isMiaoxiangModelConfig(resolved, modelConfig);
 }
 
 interface MusicCompletionRequestBody {

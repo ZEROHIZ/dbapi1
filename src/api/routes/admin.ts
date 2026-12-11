@@ -325,8 +325,9 @@ export default {
                     lastLoginDetectedAt: snapshot.probeResult?.isLoginLikely ? Date.now() : account.lastLoginDetectedAt,
                     sessionIdSource: snapshot.token ? "browser_profile" : account.sessionIdSource
                 });
+                const syncedChannelCount = await AccountManager.syncBrowserAccountToLinkedChannels(id);
                 const mappedUpdated = AccountManager.getBrowserAccountsData().find(a => a.id === id);
-                return new SuccessfulBody(mappedUpdated);
+                return new SuccessfulBody({ ...mappedUpdated, syncedChannelCount });
             } catch (err: any) {
                 const mappedUpdated = AccountManager.getBrowserAccountsData().find(a => a.id === req.params.id);
                 return new Response({ code: 400, msg: err.message, data: mappedUpdated }, { statusCode: 400 });
@@ -375,8 +376,9 @@ export default {
                     lastProbeError: "",
                     lastLoginDetectedAt: probeResult?.isLoginLikely ? Date.now() : (warmedAccount || account).lastLoginDetectedAt,
                 });
+                const syncedChannelCount = await AccountManager.syncBrowserAccountToLinkedChannels(id);
                 const mappedUpdated = AccountManager.getBrowserAccountsData().find(a => a.id === id);
-                return new SuccessfulBody(mappedUpdated);
+                return new SuccessfulBody({ ...mappedUpdated, syncedChannelCount });
             } catch (err: any) {
                 await AccountManager.updateAccount(req.params.id, {
                     lastProbeAt: Date.now(),

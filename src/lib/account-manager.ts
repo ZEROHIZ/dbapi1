@@ -98,6 +98,8 @@ export interface Account {
   modelMapping?: string; 
   // 备注，用于区分同一渠道下的不同 Key
   remark?: string;
+  // 关联的浏览器档案账号 ID（用于浏览器同步 Cookie 后自动回写渠道 Token）
+  sourceBrowserAccountId?: string;
   // 模型合并策略
   mergePolicy?: "new" | "merge";
 
@@ -491,6 +493,7 @@ class AccountManager extends EventEmitter {
           baseUrl: a.baseUrl, apiKey: a.apiKey, capability: a.capability, modelName: a.modelName,
           models: a.models, modelMapping: a.modelMapping, mergePolicy: a.mergePolicy || "merge",
           remark: a.remark,
+          sourceBrowserAccountId: a.sourceBrowserAccountId,
           deviceId: a.deviceId, webId: a.webId, userId: a.userId,
           targetUrl: a.targetUrl,
           enableProbe: a.enableProbe,
@@ -1085,6 +1088,7 @@ class AccountManager extends EventEmitter {
           token: t || accountId,
           name: channelName,
           remark: tokens.length > 1 ? `Key ${i + 1}` : (extra.remark || ''),
+          sourceBrowserAccountId: extra.sourceBrowserAccountId || "",
           enabled: extra.enabled !== undefined ? !!extra.enabled : true,
           type: extra.type || "doubao",
           weight: extra.weight || 1,
@@ -1542,6 +1546,7 @@ class AccountManager extends EventEmitter {
           lastProbeError: "",
           lastLoginDetectedAt: probeResult?.isLoginLikely ? Date.now() : (warmedAccount || account).lastLoginDetectedAt,
         });
+        await this.syncBrowserAccountToLinkedChannels(account.id);
       } catch (err: any) {
         logger.error("[AccountManager] 浏览器档案探活失败 [" + account.name + "]:", err);
         await this.updateAccount(account.id, {
@@ -1557,6 +1562,68 @@ class AccountManager extends EventEmitter {
     } finally {
       this.browserProbeJobRunning = false;
     }
+  }
+
+  /**
+   * 将浏览器账号最新获取到的 sessionid / 指纹信息自动回写到“渠道管理”中对应的 API 渠道账号
+   */
+  public async syncBrowserAccountToLinkedChannels(browserAccountId: string): Promise<number> {
+    const browserAcc = this.getBrowserAccountById(browserAccountId);
+    if (!browserAcc || !browserAcc.token || browserAcc.token === browserAcc.id) {
+      return 0;
+    }
+
+    const apiAccounts = this.accounts.filter((a) => !this.isBrowserManagedAccount(a));
+    let linked = apiAccounts.filter((a) => a.sourceBrowserAccountId === browserAcc.id);
+
+    // 兼容未显式绑定 sourceBrowserAccountId 的存量渠道：按同名 + 同备注精确匹配
+    if (linked.length === 0 && browserAcc.name) {
+      const bName = browserAcc.name.trim();
+      const bRemark = (browserAcc.remark || "").trim();
+      if (bRemark) {
+        linked = apiAccounts.filter(
+          (a) => (a.name || "").trim() === bName && (a.remark || "").trim() === bRemark
+        );
+      } else {
+        const sameName = apiAccounts.filter((a) => (a.name || "").trim() === bName);
+        if (sameName.length === 1) {
+          linked = sameName;
+        }
+      }
+    }
+
+    if (linked.length === 0) {
+      return 0;
+    }
+
+    let updatedCount = 0;
+    for (const target of linked) {
+      const changed =
+        target.token !== browserAcc.token ||
+        (browserAcc.webId && target.webId !== browserAcc.webId) ||
+        (browserAcc.deviceId && target.deviceId !== browserAcc.deviceId) ||
+        (browserAcc.userId && target.userId !== browserAcc.userId) ||
+        target.sourceBrowserAccountId !== browserAcc.id;
+
+      if (changed) {
+        target.token = browserAcc.token;
+        if (browserAcc.webId) target.webId = browserAcc.webId;
+        if (browserAcc.deviceId) target.deviceId = browserAcc.deviceId;
+        if (browserAcc.userId) target.userId = browserAcc.userId;
+        target.sourceBrowserAccountId = browserAcc.id;
+        target.cooldownUntil = 0;
+        target.cooldownReason = "";
+        updatedCount++;
+      }
+    }
+
+    if (updatedCount > 0) {
+      await this.saveAccounts();
+      logger.info(
+        `[AccountManager] 已将浏览器账号 [${browserAcc.name}${browserAcc.remark ? ` (${browserAcc.remark})` : ""}] 的最新登录态同步至 ${updatedCount} 个关联渠道账号`
+      );
+    }
+    return updatedCount;
   }
 
   private isBrowserManagedAccount(account: Account) {

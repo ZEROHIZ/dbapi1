@@ -22,14 +22,13 @@ import requestLogger from "@/lib/request-logger.ts";
 import logger from "@/lib/logger.ts";
 import { resolveRouteAuth } from "@/lib/route-executor.ts";
 import { computeRateLimitBackoffMs, isRateLimitError } from "@/lib/scheduler.ts";
+import { isMiaoxiangModelConfig } from "@/doubao/miaoxiang-models.ts";
 
 function isMiaoxiangModel(model?: string, accountId?: string): boolean {
     if (!model) return false;
     const resolved = AccountManager.getMappedModel(accountId || "", model) || model;
-    if (resolved === "doubao-music" || resolved === "default") return false;
-    if (resolved.includes("miaoxiang")) return true;
-    const normalized = resolved.trim().toLowerCase().replace(/\s+/g, "");
-    return miaoxiangmusic.MIAOXIANG_MODELS.some(m => m.modelName.toLowerCase().replace(/\s+/g, "") === normalized);
+    const modelConfig = ModelManager.getModelConfig(model) || ModelManager.getModelConfig(resolved);
+    return isMiaoxiangModelConfig(resolved, modelConfig);
 }
 
 async function acquireAccountByAuth(
