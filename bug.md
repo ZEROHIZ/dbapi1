@@ -1952,3 +1952,20 @@ if errorlevel 1 goto :fail
 4. **公共客户端与系统设置接入三档模式**：在 `src/doubao/client.ts` 支持 `auto`（默认协议，风控自动切浏览器重试）/ `protocol` / `browser`，`images.ts` 与 `chat.ts` 使用动态 `fp`；在 `settings.html` 与 `admin.js` 增加「豆包请求模式」和「浏览器空闲自动关闭 (秒)」配置。
 5. **修复账号池并发与冷却显示**：`processQueue()` 改为 `i--` 连续派发，新增 `scheduleQueueWakeupAt()` 到期唤醒，统一 `acquireToken` 复用 `isAccountSupportingModel()`，并在 `getAccountsData()` / `getStats()` 返回真实 `cooldown` 状态。
 6. **单元测试**：新增 `tests/unit/doubao-client.test.ts`。
+
+---
+
+## Bug #65: 豆包浏览器模式 `page.exposeFunction` 在 fingerprint-chromium 144 下报 `this._global[this._globalBindingName] is not a function`
+
+**日期**：2026-12-22
+
+### 问题描述
+在 `auto` 模式命中风控自动切入无头 Chromium 后，页面环境加载完成，但执行流式 `fetch` 时抛出：
+`page.evaluate: TypeError: this._global[this._globalBindingName] is not a function`。
+
+### 根本原因
+实测验证 `playwright-core 1.60` + `fingerprint-chromium 144`（ungoogled-chromium）组合下，无论在 `page.goto` 前还是后调用 `page.exposeFunction`，其 CDP binding 在页面执行时均报 `this._global[this._globalBindingName] is not a function`。
+
+### 修复方案
+- 在 [src/doubao/browser-service.ts](file:///d:/daima/doubao-free-api-master/src/doubao/browser-service.ts) 中完全移除 `page.exposeFunction("__doubaoStreamBridge", ...)`。
+- 改为基于不可枚举 `Symbol.for("doubao.fetch.streams")` 的**事件驱动拉取式缓冲桥**：`page.evaluate` 发起 `fetch` 后直接返回响应头并在页面后台泵入 `ReadableStream` 分片，Node 端通过 Promise waiter 零延迟拉取分片写入 `PassThrough` 流，同时支持 `AbortController` 断流清理与零全局变量暴露。

@@ -1,6 +1,6 @@
 /**
  * @file browser-service.ts
- * @description 豆包按需非驻留浏览器请求服务，仅在需要时懒启动无头 Chromium，在 www.doubao.com/chat/ 上下文内通过原生 fetch（由页面 bdms SDK 自动签名）发送普通/SSE 流式请求，并在空闲超时后自动关闭进程释放内存。
+ * @description 豆包按需非驻留浏览器请求服务，仅在需要时懒启动无头 Chromium，在 www.doubao.com/chat/ 上下文内通过原生 fetch（由页面 bdms SDK 自动签名）发送普通/SSE 流式请求，并使用基于 Symbol 的拉取式缓冲桥回传 SSE 分片（避免 Playwright exposeFunction 在 fingerprint-chromium 144 下的 CDP binding 失效问题），空闲超时后自动关闭进程释放内存。
  */
 
 import crypto from "crypto";
@@ -24,14 +24,9 @@ const FORBIDDEN_BROWSER_HEADERS = new Set([
     "priority",
 ]);
 
-interface StreamBridgeEntry {
+interface ActiveStreamHandle {
     stream: PassThrough;
-    resolveMeta: (meta: { status: number; statusText: string; headers: Record<string, string> }) => void;
-    rejectMeta: (err: Error) => void;
-    metaSettled: boolean;
-    finished: boolean;
-    metaTimer: NodeJS.Timeout;
-    finishRequest: () => void;
+    cancel: () => void;
 }
 
 interface BrowserSession {
@@ -41,7 +36,7 @@ interface BrowserSession {
     lastUsed: number;
     activeRequests: number;
     cookieSignature: string;
-    streams: Map<string, StreamBridgeEntry>;
+    streams: Map<string, ActiveStreamHandle>;
 }
 
 export interface BrowserRequestOptions {
@@ -205,14 +200,10 @@ class DoubaoBrowserService {
 
     private async closeSession(session: BrowserSession) {
         this.sessions.delete(session.key);
-        for (const entry of session.streams.values()) {
-            clearTimeout(entry.metaTimer);
-            if (!entry.metaSettled) {
-                entry.metaSettled = true;
-                entry.rejectMeta(new Error("浏览器会话已关闭"));
-            }
-            if (!entry.stream.destroyed) {
-                entry.stream.destroy();
+        for (const handle of [...session.streams.values()]) {
+            handle.cancel();
+            if (!handle.stream.destroyed) {
+                handle.stream.destroy();
             }
         }
         session.streams.clear();
@@ -290,7 +281,6 @@ class DoubaoBrowserService {
             }
 
             const page = await browserContext.newPage();
-            const streams = new Map<string, StreamBridgeEntry>();
             const session: BrowserSession = {
                 key,
                 context: browserContext,
@@ -298,56 +288,17 @@ class DoubaoBrowserService {
                 lastUsed: Date.now(),
                 activeRequests: 0,
                 cookieSignature,
-                streams,
+                streams: new Map<string, ActiveStreamHandle>(),
             };
 
-            await page.exposeFunction("__doubaoStreamBridge", (reqId: string, event: string, payload: any) => {
-                const entry = session.streams.get(reqId);
-                if (!entry) return;
-                if (event === "meta") {
-                    if (!entry.metaSettled) {
-                        entry.metaSettled = true;
-                        clearTimeout(entry.metaTimer);
-                        entry.resolveMeta(payload);
-                    }
-                } else if (event === "chunk") {
-                    if (!entry.stream.destroyed && typeof payload === "string" && payload.length > 0) {
-                        entry.stream.write(payload);
-                    }
-                } else if (event === "end") {
-                    if (!entry.metaSettled) {
-                        entry.metaSettled = true;
-                        clearTimeout(entry.metaTimer);
-                        entry.resolveMeta({ status: 200, statusText: "OK", headers: {} });
-                    }
-                    if (!entry.stream.destroyed) {
-                        entry.stream.end();
-                    }
-                    entry.finishRequest();
-                } else if (event === "error") {
-                    const err = new Error(String(payload || "浏览器流式请求失败"));
-                    if (!entry.metaSettled) {
-                        entry.metaSettled = true;
-                        clearTimeout(entry.metaTimer);
-                        entry.rejectMeta(err);
-                    } else if (!entry.stream.destroyed) {
-                        entry.stream.destroy(err);
-                    }
-                    entry.finishRequest();
-                }
-            });
-
             page.once("close", () => {
-                for (const entry of [...session.streams.values()]) {
-                    if (!entry.metaSettled) {
-                        entry.metaSettled = true;
-                        clearTimeout(entry.metaTimer);
-                        entry.rejectMeta(new Error("浏览器页面已关闭"));
-                    } else if (!entry.stream.destroyed) {
-                        entry.stream.destroy(new Error("浏览器页面已关闭"));
+                for (const handle of [...session.streams.values()]) {
+                    handle.cancel();
+                    if (!handle.stream.destroyed) {
+                        handle.stream.destroy(new Error("浏览器页面已关闭"));
                     }
-                    entry.finishRequest();
                 }
+                session.streams.clear();
                 this.sessions.delete(key);
             });
 
@@ -464,20 +415,11 @@ class DoubaoBrowserService {
         session.activeRequests++;
         session.lastUsed = Date.now();
 
-        let metaResolve!: (meta: { status: number; statusText: string; headers: Record<string, string> }) => void;
-        let metaReject!: (err: Error) => void;
-        const metaPromise = new Promise<{ status: number; statusText: string; headers: Record<string, string> }>(
-            (resolve, reject) => {
-                metaResolve = resolve;
-                metaReject = reject;
-            }
-        );
-
+        let cancelled = false;
+        let finished = false;
         const finishRequest = () => {
-            const entry = session.streams.get(reqId);
-            if (!entry || entry.finished) return;
-            entry.finished = true;
-            clearTimeout(entry.metaTimer);
+            if (finished) return;
+            finished = true;
             session.streams.delete(reqId);
             session.activeRequests = Math.max(0, session.activeRequests - 1);
             session.lastUsed = Date.now();
@@ -486,90 +428,229 @@ class DoubaoBrowserService {
                 .catch(() => {});
         };
 
-        const metaTimer = setTimeout(() => {
-            const entry = session.streams.get(reqId);
-            if (entry && !entry.metaSettled) {
-                entry.metaSettled = true;
-                metaReject(new Error(`[DoubaoBrowserService] 等待浏览器响应头超时 (${timeoutMs}ms)`));
-                if (!stream.destroyed) {
-                    stream.destroy();
-                }
-                finishRequest();
-            }
-        }, Math.min(timeoutMs, 60_000));
-        if (typeof metaTimer.unref === "function") {
-            metaTimer.unref();
-        }
-
-        const entry: StreamBridgeEntry = {
-            stream,
-            resolveMeta: metaResolve,
-            rejectMeta: metaReject,
-            metaSettled: false,
-            finished: false,
-            metaTimer,
-            finishRequest,
+        const cleanupRemoteStream = () => {
+            if (session.page.isClosed()) return;
+            session.page
+                .evaluate((id: string) => {
+                    const sym = Symbol.for("doubao.fetch.streams");
+                    const store = (globalThis as any)[sym];
+                    const state = store?.[id];
+                    if (state) {
+                        try {
+                            state.controller?.abort();
+                        } catch {
+                            // ignore
+                        }
+                        if (state.waiter) {
+                            const w = state.waiter;
+                            state.waiter = null;
+                            w();
+                        }
+                        delete store[id];
+                    }
+                }, reqId)
+                .catch(() => {});
         };
-        session.streams.set(reqId, entry);
 
-        stream.once("close", () => {
+        const cancel = () => {
+            if (cancelled) return;
+            cancelled = true;
+            cleanupRemoteStream();
             finishRequest();
+        };
+
+        session.streams.set(reqId, { stream, cancel });
+        stream.once("close", () => {
+            cancel();
         });
 
-        // 不等待完整流结束，仅等待 meta 响应头；后续分片通过 __doubaoStreamBridge 持续推送
-        session.page
-            .evaluate(
-                async ({ id, reqUrl, reqMethod, reqHeaders, reqBody }) => {
-                    const bridge = (window as any).__doubaoStreamBridge;
+        let meta: { status: number; statusText: string; headers: Record<string, string> };
+        try {
+            const initResult = await session.page.evaluate(
+                async ({ id, reqUrl, reqMethod, reqHeaders, reqBody, reqTimeoutMs }) => {
+                    const sym = Symbol.for("doubao.fetch.streams");
+                    const store = ((globalThis as any)[sym] = (globalThis as any)[sym] || {});
+                    const controller = new AbortController();
+                    const state: any = {
+                        chunks: [] as string[],
+                        done: false,
+                        error: null as string | null,
+                        waiter: null as (() => void) | null,
+                        controller,
+                    };
+                    store[id] = state;
+
+                    const wake = () => {
+                        if (state.waiter) {
+                            const w = state.waiter;
+                            state.waiter = null;
+                            w();
+                        }
+                    };
+
+                    const abortTimer = setTimeout(() => {
+                        controller.abort();
+                    }, reqTimeoutMs);
+
                     try {
                         const res = await fetch(reqUrl, {
                             method: reqMethod,
                             headers: reqHeaders,
                             body: reqMethod === "GET" || reqMethod === "HEAD" ? undefined : reqBody,
                             credentials: "include",
+                            signal: controller.signal,
                         });
-                        await bridge(id, "meta", {
+
+                        const metaHeaders = Object.fromEntries(res.headers.entries());
+
+                        // 后台持续读取 ReadableStream 到内存队列，不阻塞响应头返回
+                        (async () => {
+                            try {
+                                if (!res.body) {
+                                    const text = await res.text();
+                                    if (text) {
+                                        state.chunks.push(text);
+                                        wake();
+                                    }
+                                    state.done = true;
+                                    wake();
+                                    return;
+                                }
+                                const reader = res.body.getReader();
+                                const decoder = new TextDecoder("utf-8");
+                                while (true) {
+                                    const { done, value } = await reader.read();
+                                    if (done) break;
+                                    if (value && value.byteLength > 0) {
+                                        const text = decoder.decode(value, { stream: true });
+                                        if (text) {
+                                            state.chunks.push(text);
+                                            wake();
+                                        }
+                                    }
+                                }
+                                const tail = decoder.decode();
+                                if (tail) {
+                                    state.chunks.push(tail);
+                                    wake();
+                                }
+                                state.done = true;
+                                wake();
+                            } catch (err: any) {
+                                state.error = err?.message || String(err);
+                                state.done = true;
+                                wake();
+                            } finally {
+                                clearTimeout(abortTimer);
+                            }
+                        })();
+
+                        return {
+                            ok: true as const,
                             status: res.status,
                             statusText: res.statusText,
-                            headers: Object.fromEntries(res.headers.entries()),
-                        });
-                        if (!res.body) {
-                            const text = await res.text();
-                            if (text) await bridge(id, "chunk", text);
-                            await bridge(id, "end", null);
-                            return;
-                        }
-                        const reader = res.body.getReader();
-                        const decoder = new TextDecoder("utf-8");
-                        while (true) {
-                            const { done, value } = await reader.read();
-                            if (done) break;
-                            if (value && value.byteLength > 0) {
-                                const text = decoder.decode(value, { stream: true });
-                                if (text) await bridge(id, "chunk", text);
-                            }
-                        }
-                        const tail = decoder.decode();
-                        if (tail) await bridge(id, "chunk", tail);
-                        await bridge(id, "end", null);
+                            headers: metaHeaders,
+                        };
                     } catch (err: any) {
-                        await bridge(id, "error", err?.message || String(err));
+                        clearTimeout(abortTimer);
+                        delete store[id];
+                        return {
+                            ok: false as const,
+                            error: err?.message || String(err),
+                        };
                     }
                 },
-                { id: reqId, reqUrl: url, reqMethod: method, reqHeaders: headers, reqBody: bodyStr }
-            )
-            .catch((err) => {
-                if (!entry.metaSettled) {
-                    entry.metaSettled = true;
-                    clearTimeout(entry.metaTimer);
-                    entry.rejectMeta(new Error(err?.message || String(err)));
-                } else if (!stream.destroyed) {
-                    stream.destroy(err);
+                {
+                    id: reqId,
+                    reqUrl: url,
+                    reqMethod: method,
+                    reqHeaders: headers,
+                    reqBody: bodyStr,
+                    reqTimeoutMs: timeoutMs,
                 }
-                entry.finishRequest();
-            });
+            );
 
-        const meta = await metaPromise;
+            if (!initResult.ok) {
+                throw new Error(`[DoubaoBrowserService] Browser stream fetch failed: ${initResult.error}`);
+            }
+            meta = {
+                status: initResult.status,
+                statusText: initResult.statusText,
+                headers: initResult.headers,
+            };
+        } catch (err) {
+            cancel();
+            if (!stream.destroyed) {
+                stream.destroy();
+            }
+            throw err;
+        }
+
+        // 异步事件驱动拉取浏览器内缓冲区（无 exposeFunction、零轮询延迟）
+        const deadline = Date.now() + timeoutMs;
+        (async () => {
+            try {
+                while (!cancelled && !stream.destroyed) {
+                    if (Date.now() > deadline) {
+                        stream.destroy(new Error(`[DoubaoBrowserService] 浏览器流读取超时 (${timeoutMs}ms)`));
+                        break;
+                    }
+                    if (session.page.isClosed()) {
+                        stream.destroy(new Error("浏览器页面已关闭"));
+                        break;
+                    }
+                    const batch = await session.page.evaluate((id: string) => {
+                        const sym = Symbol.for("doubao.fetch.streams");
+                        const store = (globalThis as any)[sym];
+                        const state = store?.[id];
+                        if (!state) {
+                            return { chunks: [] as string[], done: true, error: null as string | null };
+                        }
+                        if (state.chunks.length > 0 || state.done || state.error) {
+                            const chunks = state.chunks.splice(0);
+                            return { chunks, done: Boolean(state.done), error: state.error as string | null };
+                        }
+                        return new Promise<{ chunks: string[]; done: boolean; error: string | null }>((resolve) => {
+                            const timer = setTimeout(() => {
+                                state.waiter = null;
+                                resolve({ chunks: [], done: Boolean(state.done), error: state.error });
+                            }, 5000);
+                            state.waiter = () => {
+                                clearTimeout(timer);
+                                const chunks = state.chunks.splice(0);
+                                resolve({ chunks, done: Boolean(state.done), error: state.error });
+                            };
+                        });
+                    }, reqId);
+
+                    for (const chunk of batch.chunks) {
+                        if (!stream.destroyed && chunk) {
+                            stream.write(chunk);
+                        }
+                    }
+                    if (batch.error) {
+                        if (!stream.destroyed) {
+                            stream.destroy(new Error(`[DoubaoBrowserService] ${batch.error}`));
+                        }
+                        break;
+                    }
+                    if (batch.done) {
+                        if (!stream.destroyed) {
+                            stream.end();
+                        }
+                        break;
+                    }
+                }
+            } catch (err: any) {
+                if (!cancelled && !stream.destroyed) {
+                    stream.destroy(err instanceof Error ? err : new Error(String(err)));
+                }
+            } finally {
+                cleanupRemoteStream();
+                finishRequest();
+            }
+        })();
+
         return {
             status: meta.status,
             statusText: meta.statusText,
@@ -599,4 +680,3 @@ class DoubaoBrowserService {
 }
 
 export const doubaoBrowserService = new DoubaoBrowserService();
-
