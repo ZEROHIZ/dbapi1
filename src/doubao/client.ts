@@ -23,6 +23,7 @@ import {
     normalizeDoubaoRequestMode,
     parseDoubaoRiskControlDetail,
     peekStreamForRiskControl,
+    refreshDoubaoReplayFields,
 } from "@/doubao/risk-control.ts";
 import { doubaoBrowserService } from "@/doubao/browser-service.ts";
 
@@ -151,6 +152,34 @@ function buildFullUrl(baseUrl: string, params: Record<string, any>): string {
     return urlObj.toString();
 }
 
+function prepareBrowserRetryRequest(
+    baseUrl: string,
+    mergedParams: Record<string, any>,
+    mergedHeaders: Record<string, any>,
+    rawData: any
+): { retryUrl: string; retryHeaders: Record<string, any>; retryData: any } {
+    const retryData = refreshDoubaoReplayFields(rawData);
+    const retryParams = { ...mergedParams, web_tab_id: util.uuid() };
+    const retryUrl = buildFullUrl(baseUrl, retryParams);
+    const retryHeaders: Record<string, any> = {
+        ...mergedHeaders,
+        "X-Flow-Trace": `04-${util.uuid()}-${util.uuid().substring(0, 16)}-01`,
+    };
+    const nextLocalConvId =
+        retryData && typeof retryData === "object"
+            ? retryData?.client_meta?.local_conversation_id || retryData?.local_conversation_id
+            : undefined;
+    if (
+        typeof nextLocalConvId === "string" &&
+        nextLocalConvId.startsWith("local_") &&
+        typeof retryHeaders.Referer === "string" &&
+        /^https:\/\/www\.doubao\.com\/chat\/local_/i.test(retryHeaders.Referer)
+    ) {
+        retryHeaders.Referer = `https://www.doubao.com/chat/${nextLocalConvId}`;
+    }
+    return { retryUrl, retryHeaders, retryData };
+}
+
 export function checkDoubaoResult(result: AxiosResponse) {
     if (!result.data) return null;
     const { code, msg, data } = result.data;
@@ -251,12 +280,18 @@ export async function doubaoRequest(
                 response.status
             );
             if (peek.isRiskControl) {
-                logger.warn(
-                    `[${logTag}] 协议层命中风控 (+${Date.now() - reqStartAt}ms) [${peek.reason}]，自动切换浏览器上下文重试 ${uri}`
+                const { retryUrl, retryHeaders, retryData } = prepareBrowserRetryRequest(
+                    baseUrl,
+                    mergedParams,
+                    mergedHeaders,
+                    options.data
                 );
-                return await doubaoBrowserService.request(method, fullUrl, context, {
-                    headers: mergedHeaders,
-                    data: options.data,
+                logger.warn(
+                    `[${logTag}] 协议层命中风控 (+${Date.now() - reqStartAt}ms) [${peek.reason}]，已刷新重放标识并自动切换浏览器上下文重试 ${uri}`
+                );
+                return await doubaoBrowserService.request(method, retryUrl, context, {
+                    headers: retryHeaders,
+                    data: retryData,
                     timeout: options.timeout,
                     responseType: options.responseType,
                 });
@@ -268,12 +303,18 @@ export async function doubaoRequest(
         }
         if (isDoubaoRiskControlError(response.data, response.status)) {
             const detail = parseDoubaoRiskControlDetail(response.data, response.status);
-            logger.warn(
-                `[${logTag}] 协议层命中风控 (+${Date.now() - reqStartAt}ms) [${formatRiskControlDetail(detail)}]，自动切换浏览器上下文重试 ${uri}`
+            const { retryUrl, retryHeaders, retryData } = prepareBrowserRetryRequest(
+                baseUrl,
+                mergedParams,
+                mergedHeaders,
+                options.data
             );
-            const browserRes = await doubaoBrowserService.request(method, fullUrl, context, {
-                headers: mergedHeaders,
-                data: options.data,
+            logger.warn(
+                `[${logTag}] 协议层命中风控 (+${Date.now() - reqStartAt}ms) [${formatRiskControlDetail(detail)}]，已刷新重放标识并自动切换浏览器上下文重试 ${uri}`
+            );
+            const browserRes = await doubaoBrowserService.request(method, retryUrl, context, {
+                headers: retryHeaders,
+                data: retryData,
                 timeout: options.timeout,
                 responseType: options.responseType,
             });

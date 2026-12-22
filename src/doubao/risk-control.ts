@@ -1,11 +1,127 @@
 /**
  * @file risk-control.ts
- * @description 豆包请求模式标准化、完整 Cookie 合并、风控/人机验证错误识别（710022004 / shark_admin / verify）及 SSE 响应流前置嗅探纯工具模块。
+ * @description 豆包请求模式与浏览器窗口模式标准化、完整 Cookie 合并、风控/人机验证错误识别（710022004 / shark_admin / verify）、重放幂等字段刷新及 SSE 响应流前置嗅探纯工具模块。
  */
 
+import crypto from "crypto";
 import { PassThrough } from "stream";
 
 export type DoubaoRequestMode = "protocol" | "browser" | "auto";
+export type DoubaoBrowserWindowMode = "offscreen" | "visible" | "headless";
+
+/**
+ * 规范化豆包浏览器窗口模式（offscreen / visible / headless），兼容旧版 boolean 配置
+ */
+export function normalizeDoubaoBrowserWindowMode(
+    raw?: any,
+    legacyHeadless?: boolean,
+    defaultPlatform: string = process.platform
+): DoubaoBrowserWindowMode {
+    const value = String(raw ?? "").trim().toLowerCase();
+    if (value === "offscreen" || value === "visible" || value === "headless") {
+        return value;
+    }
+    if (typeof legacyHeadless === "boolean") {
+        return legacyHeadless ? "headless" : "offscreen";
+    }
+    return defaultPlatform === "win32" ? "offscreen" : "headless";
+}
+
+function generateLocalConvId(): string {
+    return `local_${Date.now()}${Math.floor(Math.random() * 10000)}`;
+}
+
+function refreshReplayObject(obj: any): any {
+    const cloned = JSON.parse(JSON.stringify(obj));
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+
+    if (
+        cloned?.client_meta &&
+        typeof cloned.client_meta.local_conversation_id === "string" &&
+        cloned.client_meta.local_conversation_id.startsWith("local_")
+    ) {
+        cloned.client_meta.local_conversation_id = generateLocalConvId();
+    }
+    if (typeof cloned?.local_conversation_id === "string" && cloned.local_conversation_id.startsWith("local_")) {
+        cloned.local_conversation_id = generateLocalConvId();
+    }
+    if (typeof cloned?.local_message_id === "string" && cloned.local_message_id.length > 0) {
+        cloned.local_message_id = crypto.randomUUID();
+    }
+
+    if (Array.isArray(cloned?.messages)) {
+        for (const msg of cloned.messages) {
+            if (!msg || typeof msg !== "object") continue;
+            if (typeof msg.local_message_id === "string" && msg.local_message_id.length > 0) {
+                msg.local_message_id = crypto.randomUUID();
+            }
+            if (Array.isArray(msg.content_block)) {
+                const idMap = new Map<string, string>();
+                for (const block of msg.content_block) {
+                    if (block && typeof block === "object" && typeof block.block_id === "string" && block.block_id.length > 0) {
+                        const newId = crypto.randomUUID();
+                        idMap.set(block.block_id, newId);
+                        block.block_id = newId;
+                    }
+                }
+                for (const block of msg.content_block) {
+                    if (
+                        block &&
+                        typeof block === "object" &&
+                        typeof block.parent_id === "string" &&
+                        idMap.has(block.parent_id)
+                    ) {
+                        block.parent_id = idMap.get(block.parent_id);
+                    }
+                }
+            }
+        }
+    }
+
+    if (cloned?.option && typeof cloned.option === "object") {
+        if (typeof cloned.option.unique_key === "string" && cloned.option.unique_key.length > 0) {
+            cloned.option.unique_key = crypto.randomUUID();
+        }
+        if (typeof cloned.option.create_time_ms === "number" && Number.isFinite(cloned.option.create_time_ms)) {
+            cloned.option.create_time_ms = nowMs;
+        }
+        if (
+            cloned.option.recovery_option &&
+            typeof cloned.option.recovery_option === "object" &&
+            typeof cloned.option.recovery_option.req_create_time_sec === "number" &&
+            Number.isFinite(cloned.option.recovery_option.req_create_time_sec)
+        ) {
+            cloned.option.recovery_option.req_create_time_sec = nowSec;
+        }
+    }
+
+    return cloned;
+}
+
+/**
+ * 刷新豆包请求载荷中的幂等/重放标识字段，避免回退重试时触发 710020702 is_replay 锁定
+ */
+export function refreshDoubaoReplayFields<T>(data: T): T {
+    if (data === undefined || data === null || Buffer.isBuffer(data)) {
+        return data;
+    }
+    if (typeof data === "string") {
+        try {
+            const parsed = JSON.parse(data);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                return data;
+            }
+            return JSON.stringify(refreshReplayObject(parsed)) as unknown as T;
+        } catch {
+            return data;
+        }
+    }
+    if (typeof data === "object" && !Array.isArray(data)) {
+        return refreshReplayObject(data) as T;
+    }
+    return data;
+}
 
 const RISK_CONTROL_MARKERS = [
     "710022004",

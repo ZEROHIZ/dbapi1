@@ -1,6 +1,6 @@
 /**
  * @file browser-service.ts
- * @description 豆包按需非驻留浏览器请求服务，默认在 Windows 下采用屏幕外有头 fingerprint-chromium（可经系统设置切换无头），完整加载页面以采集 mssdk 签发的 msToken 并由 bdms SDK 自动签名 a_bogus，使用基于 Symbol 的拉取式缓冲桥回传 SSE 分片并输出结构化风控诊断日志，空闲超时后自动关闭进程释放内存。
+ * @description 豆包按需非驻留浏览器请求服务，支持三档窗口模式（offscreen 屏幕外有头 / visible 可见窗口 / headless 纯无头），完整加载页面以采集 mssdk 签发的 msToken 并由 bdms SDK 自动签名 a_bogus，使用基于 Symbol 的拉取式缓冲桥回传 SSE 分片并输出结构化风控诊断日志，空闲超时后自动关闭进程释放内存。
  */
 
 import crypto from "crypto";
@@ -9,8 +9,10 @@ import { chromium, Browser, BrowserContext, Page } from "playwright-core";
 import logger from "@/lib/logger.ts";
 import type { AccountContext } from "@/doubao/client.ts";
 import {
+    DoubaoBrowserWindowMode,
     formatRiskControlDetail,
     isDoubaoRiskControlError,
+    normalizeDoubaoBrowserWindowMode,
     parseDoubaoRiskControlDetail,
 } from "@/doubao/risk-control.ts";
 
@@ -124,7 +126,7 @@ function buildCookiesForDoubao(context: AccountContext) {
 
 class DoubaoBrowserService {
     private browser: Browser | null = null;
-    private currentHeadless: boolean | null = null;
+    private currentWindowMode: DoubaoBrowserWindowMode | null = null;
     private launchPromise: Promise<Browser> | null = null;
     private sessions = new Map<string, BrowserSession>();
     private contextInitPromises = new Map<string, Promise<BrowserSession>>();
@@ -159,17 +161,17 @@ class DoubaoBrowserService {
         }
     }
 
-    private async getHeadlessSetting(): Promise<boolean> {
+    private async getWindowMode(): Promise<DoubaoBrowserWindowMode> {
         try {
             const { default: AccountManager } = await import("@/lib/account-manager.ts");
-            const value = AccountManager.getSettings().doubaoBrowserHeadless;
-            if (typeof value === "boolean") {
-                return value;
-            }
+            const settings = AccountManager.getSettings();
+            return normalizeDoubaoBrowserWindowMode(
+                settings.doubaoBrowserWindowMode,
+                settings.doubaoBrowserHeadless
+            );
         } catch {
-            // fallback below
+            return process.platform === "win32" ? "offscreen" : "headless";
         }
-        return process.platform !== "win32";
     }
 
     private scheduleIdleCleanup(delayMs: number) {
@@ -193,17 +195,18 @@ class DoubaoBrowserService {
     }
 
     private async getBrowser(executableHint?: string, fingerprintSeed?: string): Promise<Browser> {
-        const wantHeadless = await this.getHeadlessSetting();
+        const wantMode = await this.getWindowMode();
+        const wantHeadless = wantMode === "headless";
         if (this.browser && this.browser.isConnected()) {
-            if (this.currentHeadless === wantHeadless || this.getTotalActiveRequests() > 0) {
+            if (this.currentWindowMode === wantMode || this.getTotalActiveRequests() > 0) {
                 return this.browser;
             }
             logger.info(
-                `[DoubaoBrowserService] 检测到无头模式配置变更 (${this.currentHeadless} -> ${wantHeadless})，重启浏览器实例`
+                `[DoubaoBrowserService] 检测到浏览器窗口模式配置变更 (${this.currentWindowMode} -> ${wantMode})，重启浏览器实例`
             );
             const oldBrowser = this.browser;
             this.browser = null;
-            this.currentHeadless = null;
+            this.currentWindowMode = null;
             for (const s of [...this.sessions.values()]) {
                 await this.closeSession(s);
             }
@@ -221,7 +224,16 @@ class DoubaoBrowserService {
             const configuredPath = executableHint || AccountManager.getSettings().browserExecutablePath || "";
             const executablePath = BrowserProfileManager.resolveExecutablePath(configuredPath);
             const seed = deriveFingerprintSeed("doubao-browser", fingerprintSeed);
-            const modeLabel = wantHeadless ? "headless" : "headed-offscreen";
+            const windowArgs =
+                wantMode === "headless"
+                    ? [
+                          "--headless=new",
+                          "--disable-dev-shm-usage",
+                          ...(process.platform !== "win32" ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
+                      ]
+                    : wantMode === "visible"
+                    ? ["--window-size=1280,800"]
+                    : ["--window-position=-2400,-2400", "--window-size=1280,720"];
 
             const args = [
                 "--no-first-run",
@@ -230,16 +242,10 @@ class DoubaoBrowserService {
                 `--fingerprint=${seed}`,
                 "--fingerprint-platform=windows",
                 "--fingerprint-brand=Chrome",
-                ...(wantHeadless
-                    ? [
-                          "--headless=new",
-                          "--disable-dev-shm-usage",
-                          ...(process.platform !== "win32" ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
-                      ]
-                    : ["--window-position=-2400,-2400", "--window-size=1280,720"]),
+                ...windowArgs,
             ];
 
-            logger.info(`[DoubaoBrowserService] 按需启动 fingerprint-chromium (${modeLabel}, seed=${seed}): ${executablePath}`);
+            logger.info(`[DoubaoBrowserService] 按需启动 fingerprint-chromium (mode=${wantMode}, seed=${seed}): ${executablePath}`);
             const browser = await chromium.launch({
                 executablePath,
                 headless: wantHeadless,
@@ -249,13 +255,13 @@ class DoubaoBrowserService {
             browser.on("disconnected", () => {
                 if (this.browser === browser) {
                     this.browser = null;
-                    this.currentHeadless = null;
+                    this.currentWindowMode = null;
                 }
                 this.sessions.clear();
             });
             this.browser = browser;
-            this.currentHeadless = wantHeadless;
-            logger.success(`[DoubaoBrowserService] fingerprint-chromium 启动完成 (${modeLabel})`);
+            this.currentWindowMode = wantMode;
+            logger.success(`[DoubaoBrowserService] fingerprint-chromium 启动完成 (mode=${wantMode})`);
             return browser;
         })();
 
@@ -285,11 +291,11 @@ class DoubaoBrowserService {
     private async getOrCreateSession(context: AccountContext): Promise<BrowserSession> {
         const key = context.accountId || context.token || "default";
         const cookieSignature = buildCookieSignature(context);
-        const wantHeadless = await this.getHeadlessSetting();
+        const wantMode = await this.getWindowMode();
         const existing = this.sessions.get(key);
 
         if (existing && !existing.page.isClosed()) {
-            const modeMatches = this.currentHeadless === wantHeadless || this.getTotalActiveRequests() > 0;
+            const modeMatches = this.currentWindowMode === wantMode || this.getTotalActiveRequests() > 0;
             if (modeMatches && (existing.cookieSignature === cookieSignature || existing.activeRequests > 0)) {
                 existing.lastUsed = Date.now();
                 return existing;
@@ -383,9 +389,9 @@ class DoubaoBrowserService {
                 this.sessions.delete(key);
             });
 
-            const modeLabel = this.currentHeadless ? "headless" : "headed-offscreen";
+            const modeLabel = this.currentWindowMode || wantMode;
             try {
-                logger.info(`[DoubaoBrowserService] 正在为账号 [${key}] 加载豆包完整页面环境 (${modeLabel})...`);
+                logger.info(`[DoubaoBrowserService] 正在为账号 [${key}] 加载豆包完整页面环境 (mode=${modeLabel})...`);
                 await page.goto(DEFAULT_DOUBAO_CHAT_URL, {
                     waitUntil: "domcontentloaded",
                     timeout: 30_000,
@@ -459,7 +465,7 @@ class DoubaoBrowserService {
                 : JSON.stringify(options.data);
         const upperMethod = (method || "GET").toUpperCase();
         const timeoutMs = Math.max(5000, Number(options.timeout || 60_000));
-        const modeLabel = this.currentHeadless ? "headless" : "headed-offscreen";
+        const modeLabel = this.currentWindowMode || "offscreen";
         const pathname = (() => {
             try {
                 return new URL(finalUrl).pathname;
@@ -820,7 +826,7 @@ class DoubaoBrowserService {
         if (this.sessions.size === 0 && this.contextInitPromises.size === 0 && this.browser && !this.launchPromise) {
             const browserToClose = this.browser;
             this.browser = null;
-            this.currentHeadless = null;
+            this.currentWindowMode = null;
             logger.info("[DoubaoBrowserService] 无活跃请求，自动关闭 Chromium 进程释放内存");
             await browserToClose.close().catch((err: any) => {
                 logger.warn(`[DoubaoBrowserService] 关闭 Chromium 进程失败: ${err?.message || err}`);

@@ -166,7 +166,7 @@ preloadTemplates().then(() => {
                 browserExecutablePath: '',
                 doubaoRequestMode: 'auto',
                 doubaoBrowserIdleCloseSeconds: 60,
-                doubaoBrowserHeadless: false
+                doubaoBrowserWindowMode: 'offscreen'
             });
             const policies = ref([]);
 
@@ -1451,10 +1451,10 @@ preloadTemplates().then(() => {
                             setRes.data && setRes.data.doubaoBrowserIdleCloseSeconds !== undefined && setRes.data.doubaoBrowserIdleCloseSeconds !== null
                                 ? Number(setRes.data.doubaoBrowserIdleCloseSeconds)
                                 : 60,
-                        doubaoBrowserHeadless:
-                            setRes.data && typeof setRes.data.doubaoBrowserHeadless === 'boolean'
-                                ? setRes.data.doubaoBrowserHeadless
-                                : false,
+                        doubaoBrowserWindowMode:
+                            setRes.data && ['offscreen', 'visible', 'headless'].includes(setRes.data.doubaoBrowserWindowMode)
+                                ? setRes.data.doubaoBrowserWindowMode
+                                : (setRes.data && setRes.data.doubaoBrowserHeadless === true ? 'headless' : 'offscreen'),
                     };
                     policies.value = polRes.data || [];
                     providers.value = provRes.data || [];

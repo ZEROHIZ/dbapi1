@@ -16,7 +16,12 @@ import JimengModelManager from "./jimeng-model-manager.ts";
 import APIException from './exceptions/APIException.ts';
 import { generateApiKey, parseKeyList } from "@/lib/auth.ts";
 import { diffModelLists, parseModelList, selectAccountLruWeighted } from "@/lib/scheduler.ts";
-import { DoubaoRequestMode, normalizeDoubaoRequestMode } from "@/doubao/risk-control.ts";
+import {
+  DoubaoBrowserWindowMode,
+  DoubaoRequestMode,
+  normalizeDoubaoBrowserWindowMode,
+  normalizeDoubaoRequestMode,
+} from "@/doubao/risk-control.ts";
 
 
 const DATA_DIR = path.join(process.cwd(), "data");
@@ -173,6 +178,7 @@ export interface Settings {
   doubaoRequestMode?: DoubaoRequestMode;
   doubaoBrowserIdleCloseSeconds?: number;
   doubaoBrowserHeadless?: boolean;
+  doubaoBrowserWindowMode?: DoubaoBrowserWindowMode;
 }
 
 const STORED_BROWSER_COOKIE_NAMES = new Set([
@@ -300,6 +306,7 @@ class AccountManager extends EventEmitter {
     doubaoRequestMode: "auto",
     doubaoBrowserIdleCloseSeconds: 60,
     doubaoBrowserHeadless: process.platform !== "win32",
+    doubaoBrowserWindowMode: process.platform === "win32" ? "offscreen" : "headless",
   };
 
   private saveQueue: Promise<void> = Promise.resolve();
@@ -575,9 +582,11 @@ class AccountManager extends EventEmitter {
         this.settings.doubaoBrowserIdleCloseSeconds = Number.isFinite(loadedIdleSeconds) && loadedIdleSeconds >= 0
           ? Math.floor(loadedIdleSeconds)
           : 60;
-        this.settings.doubaoBrowserHeadless = typeof this.settings.doubaoBrowserHeadless === "boolean"
-          ? this.settings.doubaoBrowserHeadless
-          : process.platform !== "win32";
+        this.settings.doubaoBrowserWindowMode = normalizeDoubaoBrowserWindowMode(
+          this.settings.doubaoBrowserWindowMode,
+          this.settings.doubaoBrowserHeadless
+        );
+        this.settings.doubaoBrowserHeadless = this.settings.doubaoBrowserWindowMode === "headless";
         const rawItems = Array.isArray(this.settings.apiKeyItems) ? this.settings.apiKeyItems : [];
         const normalizedItems: ApiKeyItem[] = rawItems
           .filter((item: any) => item && typeof item.key === "string" && item.key.trim().length > 0)
@@ -625,10 +634,14 @@ class AccountManager extends EventEmitter {
       adminPassword: incomingPassword || previousPassword,
       doubaoRequestMode: normalizeDoubaoRequestMode(newSettings.doubaoRequestMode ?? this.settings.doubaoRequestMode),
       doubaoBrowserIdleCloseSeconds: resolvedIdleSeconds,
-      doubaoBrowserHeadless: typeof newSettings.doubaoBrowserHeadless === "boolean"
-        ? newSettings.doubaoBrowserHeadless
-        : (typeof this.settings.doubaoBrowserHeadless === "boolean" ? this.settings.doubaoBrowserHeadless : process.platform !== "win32"),
+      doubaoBrowserWindowMode: normalizeDoubaoBrowserWindowMode(
+        newSettings.doubaoBrowserWindowMode,
+        newSettings.doubaoBrowserHeadless !== undefined
+          ? newSettings.doubaoBrowserHeadless
+          : (this.settings.doubaoBrowserWindowMode ? undefined : this.settings.doubaoBrowserHeadless)
+      ),
     };
+    this.settings.doubaoBrowserHeadless = this.settings.doubaoBrowserWindowMode === "headless";
     try {
       const settingsToSave: Settings = {
         cooldownTime: this.settings.cooldownTime,
@@ -650,6 +663,7 @@ class AccountManager extends EventEmitter {
         doubaoRequestMode: this.settings.doubaoRequestMode,
         doubaoBrowserIdleCloseSeconds: this.settings.doubaoBrowserIdleCloseSeconds,
         doubaoBrowserHeadless: this.settings.doubaoBrowserHeadless,
+        doubaoBrowserWindowMode: this.settings.doubaoBrowserWindowMode,
       };
       await fs.writeJson(SETTINGS_FILE, settingsToSave, { spaces: 2 });
     } catch (e) {

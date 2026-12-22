@@ -10,9 +10,11 @@ import {
     buildCookieHeader,
     formatRiskControlDetail,
     isDoubaoRiskControlError,
+    normalizeDoubaoBrowserWindowMode,
     normalizeDoubaoRequestMode,
     parseDoubaoRiskControlDetail,
     peekStreamForRiskControl,
+    refreshDoubaoReplayFields,
 } from "../../src/doubao/risk-control.ts";
 
 async function readAll(stream: NodeJS.ReadableStream): Promise<string> {
@@ -143,5 +145,62 @@ test("parseDoubaoRiskControlDetail 与 formatRiskControlDetail 解析 extra.deci
     assert.equal(res.isRiskControl, true);
     assert.equal(res.detail?.verifyScene, "doubao_message_web");
     assert.match(res.reason || "", /subtype=semantic_reasoning/);
+});
+
+test("refreshDoubaoReplayFields 刷新幂等标识且不修改原对象与已有会话 ID", () => {
+    const original = {
+        client_meta: {
+            local_conversation_id: "local_123456",
+            conversation_id: "38461509777053954",
+            bot_id: "7338286299411103781",
+        },
+        messages: [
+            {
+                local_message_id: "orig-msg-id",
+                content_block: [
+                    { block_type: 10000, block_id: "orig-block-1", parent_id: "" },
+                    { block_type: 10001, block_id: "orig-block-2", parent_id: "orig-block-1" },
+                ],
+            },
+        ],
+        option: {
+            unique_key: "orig-unique-key",
+            create_time_ms: 1700000000000,
+            recovery_option: {
+                req_create_time_sec: 1700000000,
+            },
+        },
+    };
+
+    const refreshed = refreshDoubaoReplayFields(original);
+    assert.notEqual(refreshed.client_meta.local_conversation_id, "local_123456");
+    assert.match(refreshed.client_meta.local_conversation_id, /^local_\d+$/);
+    assert.equal(refreshed.client_meta.conversation_id, "38461509777053954");
+    assert.notEqual(refreshed.messages[0].local_message_id, "orig-msg-id");
+    assert.notEqual(refreshed.messages[0].content_block[0].block_id, "orig-block-1");
+    assert.notEqual(refreshed.messages[0].content_block[1].block_id, "orig-block-2");
+    assert.equal(
+        refreshed.messages[0].content_block[1].parent_id,
+        refreshed.messages[0].content_block[0].block_id
+    );
+    assert.notEqual(refreshed.option.unique_key, "orig-unique-key");
+    assert.notEqual(refreshed.option.create_time_ms, 1700000000000);
+    assert.notEqual(refreshed.option.recovery_option.req_create_time_sec, 1700000000);
+
+    // 原对象不得被原地修改
+    assert.equal(original.client_meta.local_conversation_id, "local_123456");
+    assert.equal(original.messages[0].local_message_id, "orig-msg-id");
+    assert.equal(original.messages[0].content_block[0].block_id, "orig-block-1");
+    assert.equal(original.option.unique_key, "orig-unique-key");
+});
+
+test("normalizeDoubaoBrowserWindowMode 兼容显式三档模式、旧版布尔值与平台默认", () => {
+    assert.equal(normalizeDoubaoBrowserWindowMode("visible", true, "linux"), "visible");
+    assert.equal(normalizeDoubaoBrowserWindowMode("OFFSCREEN", true, "linux"), "offscreen");
+    assert.equal(normalizeDoubaoBrowserWindowMode("headless", false, "win32"), "headless");
+    assert.equal(normalizeDoubaoBrowserWindowMode(undefined, true, "win32"), "headless");
+    assert.equal(normalizeDoubaoBrowserWindowMode(undefined, false, "linux"), "offscreen");
+    assert.equal(normalizeDoubaoBrowserWindowMode(undefined, undefined, "win32"), "offscreen");
+    assert.equal(normalizeDoubaoBrowserWindowMode(undefined, undefined, "linux"), "headless");
 });
 

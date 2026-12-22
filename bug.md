@@ -1991,3 +1991,23 @@ if errorlevel 1 goto :fail
 - 在 [src/doubao/sse.ts](file:///d:/daima/doubao-free-api-master/src/doubao/sse.ts) 新增 `extractImageUrlsFromRichMedia()`，同时兼容 `block_type === 2074` 与 `block_type === 10084`（含 `creation_full_content`），优先提取 `image_ori_raw.url` 并按 `key` 去重，同时将 `STREAM_TIMEOUT_CONTROL` 纳入忽略控制事件。
 - 在 [src/doubao/client.ts](file:///d:/daima/doubao-free-api-master/src/doubao/client.ts) 与 [src/doubao/browser-service.ts](file:///d:/daima/doubao-free-api-master/src/doubao/browser-service.ts) 补齐 `Content-Type: application/json`、`DOUBAO_PC_VERSION = "3.51.0"` 与 URL 查询参数 `fp`。
 - 在 [tests/unit/sse.test.ts](file:///d:/daima/doubao-free-api-master/tests/unit/sse.test.ts) 补充 `block_type: 10084` 真包解析与去重单元测试。
+
+---
+
+## Bug #67: `auto` 模式回退浏览器时复用协议层幂等 ID 导致 `710020702-system error | is_replay: "true"` 及缺少可见窗口排查模式
+
+**日期**：2026-12-23
+
+### 问题描述
+1. 生产环境中 `auto` 模式协议层命中 `710022004` 后自动切换屏幕外有头浏览器重试，浏览器并未再次命中 `710022004`，但等待约 33 秒后报错：
+   `[请求doubao失败]: 710020702-system error | detail={"extra":{"is_replay":"true"}}`。
+2. 屏幕外有头模式移出屏幕视线，出现异常时无法直接观察浏览器窗口状态。
+
+### 根本原因
+`src/doubao/client.ts` 在 `mode === "auto"` 回退浏览器时，直接复用了协议层已发送过的同一套 `client_meta.local_conversation_id`、`messages[].local_message_id`、`block_id`、`option.unique_key`、`create_time_ms`、`web_tab_id` 与 `X-Flow-Trace`。即便协议请求被 `710022004` 拒绝，豆包服务端已登记上述幂等 ID，导致浏览器重试被判定为重放请求锁定（实测 100% 复现 `+33182ms -> 710020702 is_replay: "true"`；刷新全套 ID 后 `+24115ms -> SSE_ACK + image_ori_raw` 直接出图成功）。
+
+### 修复方案
+- 在 [src/doubao/risk-control.ts](file:///d:/daima/doubao-free-api-master/src/doubao/risk-control.ts) 新增 `refreshDoubaoReplayFields()`（深拷贝刷新 `local_conversation_id`、`local_message_id`、`block_id` 并重映射 `parent_id`、`option.unique_key`、`create_time_ms`、`req_create_time_sec`）及 `normalizeDoubaoBrowserWindowMode()`。
+- 在 [src/doubao/client.ts](file:///d:/daima/doubao-free-api-master/src/doubao/client.ts) 新增 `prepareBrowserRetryRequest()`，在流式与非流式 `auto` 回退分支中刷新载荷幂等字段、`web_tab_id`、`X-Flow-Trace` 及 `Referer`。
+- 在 [src/doubao/browser-service.ts](file:///d:/daima/doubao-free-api-master/src/doubao/browser-service.ts)、[src/lib/account-manager.ts](file:///d:/daima/doubao-free-api-master/src/lib/account-manager.ts)、[public/templates/settings.html](file:///d:/daima/doubao-free-api-master/public/templates/settings.html) 和 [public/js/admin.js](file:///d:/daima/doubao-free-api-master/public/js/admin.js) 将原无头开关升级为三档窗口模式 `doubaoBrowserWindowMode`（`offscreen` / `visible` / `headless`），兼容旧版 `doubaoBrowserHeadless` 布尔字段。
+- 在 [tests/unit/doubao-client.test.ts](file:///d:/daima/doubao-free-api-master/tests/unit/doubao-client.test.ts) 补充 `refreshDoubaoReplayFields` 与 `normalizeDoubaoBrowserWindowMode` 单元测试。

@@ -93,20 +93,14 @@
                 </div>
                 <p class="text-[10px] text-slate-500">仅在触发浏览器请求时按需启动 Chromium，空闲超过此秒数自动关闭进程释放内存（填 0 表示用完即关，默认 60 秒，不会常驻）。</p>
             </div>
-            <div class="col-span-full">
-                <div class="flex items-center justify-between p-4 bg-slate-50 dark:bg-slate-800/30 rounded-2xl">
-                    <div>
-                        <h4 class="font-bold text-sm">豆包浏览器模式使用无头运行</h4>
-                        <p class="text-[10px] text-slate-500">关闭（推荐）：使用屏幕外有头 fingerprint-chromium 绕过风控，不打扰桌面且空闲自动关闭；开启：纯无头模式（更省资源，但易触发 710022004 风控）。</p>
-                    </div>
-                    <button @click="settings.doubaoBrowserHeadless = !settings.doubaoBrowserHeadless"
-                        :class="settings.doubaoBrowserHeadless === true ? 'bg-primary shadow-primary/20' : 'bg-slate-300 dark:bg-slate-700'"
-                        class="w-12 h-6 rounded-full relative transition-all duration-300 shadow-lg">
-                        <div :class="settings.doubaoBrowserHeadless === true ? 'translate-x-6' : 'translate-x-1'"
-                            class="absolute top-1 w-4 h-4 bg-white rounded-full transition-transform duration-300">
-                        </div>
-                    </button>
-                </div>
+            <div class="col-span-full space-y-1.5">
+                <label class="text-xs font-bold text-slate-400 uppercase tracking-wider">豆包浏览器窗口模式</label>
+                <select v-model="settings.doubaoBrowserWindowMode" class="input-field">
+                    <option value="offscreen">屏幕外有头（推荐，过风控且不打扰桌面）</option>
+                    <option value="visible">可见窗口（弹出真实窗口，便于直接观察排查）</option>
+                    <option value="headless">纯无头模式（省资源，但易触发 710022004 风控）</option>
+                </select>
+                <p class="text-[10px] text-slate-500">当协议层命中风控并自动切换至浏览器模式，或强制使用浏览器模式时生效；切换后空闲时自动应用。</p>
             </div>
             <div class="col-span-full">
                 <div class="flex items-center justify-between p-4 bg-slate-50 dark:bg-slate-800/30 rounded-2xl">
