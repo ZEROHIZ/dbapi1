@@ -18,8 +18,10 @@ import AccountManager, {
 } from "@/lib/account-manager.ts";
 import {
     buildCookieHeader,
+    formatRiskControlDetail,
     isDoubaoRiskControlError,
     normalizeDoubaoRequestMode,
+    parseDoubaoRiskControlDetail,
     peekStreamForRiskControl,
 } from "@/doubao/risk-control.ts";
 import { doubaoBrowserService } from "@/doubao/browser-service.ts";
@@ -29,7 +31,7 @@ export { buildCookieHeader };
 export const DOUBAO_ASSISTANT_ID = "497858";
 export const DOUBAO_BOT_ID = "7338286299411103781";
 export const DOUBAO_VERSION_CODE = "20800";
-export const DOUBAO_PC_VERSION = "3.48.1";
+export const DOUBAO_PC_VERSION = "3.51.0";
 export const DOUBAO_DEFAULT_FP = "verify_mo74hegl_65XSbmNq_VzEk_4xVN_82vA_eSxvgTxd2Jbb";
 
 export const DOUBAO_FAKE_HEADERS = {
@@ -37,6 +39,7 @@ export const DOUBAO_FAKE_HEADERS = {
     "Accept-Encoding": "gzip, deflate, br, zstd",
     "Accept-language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
     "Cache-control": "no-cache",
+    "Content-Type": "application/json",
     "Last-event-id": "undefined",
     Origin: "https://www.doubao.com",
     Pragma: "no-cache",
@@ -60,6 +63,8 @@ export interface AccountContext {
     sourceBrowserAccountId?: string;
     browserCookies?: BrowserCookieSnapshot[];
     browserStorageState?: BrowserStorageSnapshot;
+    browserFingerprintSeed?: string;
+    msToken?: string;
     fp?: string;
     userAgent?: string;
     browserExecutablePath?: string;
@@ -69,16 +74,19 @@ export type DoubaoRequestOptions = AxiosRequestConfig & {
     skipBrowserMode?: boolean;
 };
 
-function extractFpFromCookies(cookies?: BrowserCookieSnapshot[]): string {
+function extractCookieValue(cookies: BrowserCookieSnapshot[] | undefined, name: string): string {
     if (!Array.isArray(cookies)) return "";
-    const found = cookies.find((c) => String(c?.name || "").toLowerCase() === "s_v_web_id");
+    const target = name.toLowerCase();
+    const found = cookies.find((c) => String(c?.name || "").toLowerCase() === target);
     return found?.value ? String(found.value).trim() : "";
 }
 
 export function normalizeAccount(account: string | any): AccountContext {
     const resolved = AccountManager.getResolvedBrowserAuth(account);
     const browserCookies = resolved.browserCookies || [];
-    const fp = extractFpFromCookies(browserCookies);
+    const fp = extractCookieValue(browserCookies, "s_v_web_id");
+    const rawMsToken = extractCookieValue(browserCookies, "msToken");
+    const msToken = rawMsToken.length >= 100 ? rawMsToken : "";
     const userAgent = String(resolved.browserFingerprint?.userAgent?.value || "").trim() || undefined;
 
     if (typeof account === "string") {
@@ -89,6 +97,8 @@ export function normalizeAccount(account: string | any): AccountContext {
             userId: util.uuid(false),
             browserCookies,
             browserStorageState: resolved.browserStorageState,
+            browserFingerprintSeed: resolved.browserFingerprintSeed || undefined,
+            msToken: msToken || undefined,
             fp: fp || undefined,
             userAgent,
             browserExecutablePath: resolved.browserExecutablePath || undefined,
@@ -103,6 +113,8 @@ export function normalizeAccount(account: string | any): AccountContext {
         sourceBrowserAccountId: account.sourceBrowserAccountId || undefined,
         browserCookies,
         browserStorageState: resolved.browserStorageState,
+        browserFingerprintSeed: account.browserFingerprintSeed || resolved.browserFingerprintSeed || undefined,
+        msToken: msToken || undefined,
         fp: fp || undefined,
         userAgent,
         browserExecutablePath: account.browserExecutablePath || resolved.browserExecutablePath || undefined,
@@ -162,6 +174,7 @@ export async function doubaoRequest(
         device_platform: "web",
         doubao_device_platform: "web",
         doubao_pc_version: DOUBAO_PC_VERSION,
+        fp: context.fp || DOUBAO_DEFAULT_FP,
         language: "zh",
         os: "windows",
         pc_version: DOUBAO_PC_VERSION,
@@ -177,6 +190,7 @@ export async function doubaoRequest(
         web_id: context.webId,
         web_platform: "browser",
         web_tab_id: util.uuid(),
+        ...(context.msToken ? { msToken: context.msToken } : {}),
         ...(options.params || {}),
     };
     const mergedHeaders: Record<string, any> = {
@@ -199,8 +213,12 @@ export async function doubaoRequest(
 
     const mode = normalizeDoubaoRequestMode(AccountManager.getSettings().doubaoRequestMode);
     const fullUrl = buildFullUrl(baseUrl, mergedParams);
+    const fpVal = String(mergedParams.fp || context.fp || DOUBAO_DEFAULT_FP);
+    const msTokenVal = String((mergedParams as any).msToken || "");
 
-    logger.info(`[${logTag}] Mode: ${mode}${skipBrowserMode ? " (skipBrowser)" : ""} | DeviceID: ${context.deviceId} | WebID: ${context.webId} | Cookies: ${(context.browserCookies || []).length}`);
+    logger.info(
+        `[${logTag}] Mode=${mode}${skipBrowserMode ? "(skipBrowser)" : ""} | URI=${uri} | DeviceID=${context.deviceId} | WebID=${context.webId} | FP=${fpVal.slice(0, 22)}... | Cookies=${(context.browserCookies || []).length} | msToken=${msTokenVal ? `len(${msTokenVal.length})` : "none"}`
+    );
     logRequest(
         requestConfig.method || method,
         requestConfig.url || uri,
@@ -222,6 +240,7 @@ export async function doubaoRequest(
         return checkDoubaoResult(browserRes as any);
     }
 
+    const reqStartAt = Date.now();
     const response = await axios.request(requestConfig);
 
     if (!skipBrowserMode && mode === "auto") {
@@ -232,7 +251,9 @@ export async function doubaoRequest(
                 response.status
             );
             if (peek.isRiskControl) {
-                logger.warn(`[${logTag}] 协议层命中风控 (${peek.reason})，自动切换浏览器上下文重试 ${uri}`);
+                logger.warn(
+                    `[${logTag}] 协议层命中风控 (+${Date.now() - reqStartAt}ms) [${peek.reason}]，自动切换浏览器上下文重试 ${uri}`
+                );
                 return await doubaoBrowserService.request(method, fullUrl, context, {
                     headers: mergedHeaders,
                     data: options.data,
@@ -246,7 +267,10 @@ export async function doubaoRequest(
             };
         }
         if (isDoubaoRiskControlError(response.data, response.status)) {
-            logger.warn(`[${logTag}] 协议层命中风控，自动切换浏览器上下文重试 ${uri}`);
+            const detail = parseDoubaoRiskControlDetail(response.data, response.status);
+            logger.warn(
+                `[${logTag}] 协议层命中风控 (+${Date.now() - reqStartAt}ms) [${formatRiskControlDetail(detail)}]，自动切换浏览器上下文重试 ${uri}`
+            );
             const browserRes = await doubaoBrowserService.request(method, fullUrl, context, {
                 headers: mergedHeaders,
                 data: options.data,
@@ -255,6 +279,9 @@ export async function doubaoRequest(
             });
             return checkDoubaoResult(browserRes as any);
         }
+    } else if (options.responseType !== "stream" && isDoubaoRiskControlError(response.data, response.status)) {
+        const detail = parseDoubaoRiskControlDetail(response.data, response.status);
+        logger.warn(`[${logTag}] 协议层命中风控 (+${Date.now() - reqStartAt}ms) [${formatRiskControlDetail(detail)}]`);
     }
 
     if (options.responseType === "stream") {

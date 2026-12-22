@@ -8,8 +8,10 @@ import assert from "node:assert/strict";
 import { PassThrough } from "stream";
 import {
     buildCookieHeader,
+    formatRiskControlDetail,
     isDoubaoRiskControlError,
     normalizeDoubaoRequestMode,
+    parseDoubaoRiskControlDetail,
     peekStreamForRiskControl,
 } from "../../src/doubao/risk-control.ts";
 
@@ -111,5 +113,35 @@ test("peekStreamForRiskControl 对正常 SSE 流零字节丢失重放", async ()
 
     const full = await readAll(res.replayStream);
     assert.equal(full, part1 + part2 + part3);
+});
+
+test("parseDoubaoRiskControlDetail 与 formatRiskControlDetail 解析 extra.decision 嵌套明细", async () => {
+    const ssePayload =
+        'event: STREAM_ERROR\ndata: {"error_code":710022004,"error_msg":"rate limited","extra":{"decision":"{\\"from\\":\\"shark_admin\\",\\"type\\":\\"verify\\",\\"subtype\\":\\"semantic_reasoning\\",\\"verify_scene\\":\\"doubao_message_web\\",\\"log_id\\":\\"20261222ABC\\"}"}}\n\n';
+    const detail = parseDoubaoRiskControlDetail(ssePayload, 200);
+    assert.ok(detail);
+    assert.equal(detail.errorCode, 710022004);
+    assert.equal(detail.errorMsg, "rate limited");
+    assert.equal(detail.from, "shark_admin");
+    assert.equal(detail.type, "verify");
+    assert.equal(detail.subtype, "semantic_reasoning");
+    assert.equal(detail.verifyScene, "doubao_message_web");
+    assert.equal(detail.logId, "20261222ABC");
+
+    const formatted = formatRiskControlDetail(detail);
+    assert.match(formatted, /code=710022004/);
+    assert.match(formatted, /from=shark_admin/);
+    assert.match(formatted, /type=verify/);
+    assert.match(formatted, /subtype=semantic_reasoning/);
+    assert.match(formatted, /scene=doubao_message_web/);
+    assert.match(formatted, /log_id=20261222ABC/);
+
+    const raw = new PassThrough();
+    const peekPromise = peekStreamForRiskControl(raw, "text/event-stream", 200, 1000);
+    raw.write(ssePayload);
+    const res = await peekPromise;
+    assert.equal(res.isRiskControl, true);
+    assert.equal(res.detail?.verifyScene, "doubao_message_web");
+    assert.match(res.reason || "", /subtype=semantic_reasoning/);
 });
 

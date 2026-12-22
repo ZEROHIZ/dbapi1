@@ -1,6 +1,6 @@
 /**
  * @file browser-service.ts
- * @description 豆包按需非驻留浏览器请求服务，仅在需要时懒启动无头 Chromium，在 www.doubao.com/chat/ 上下文内通过原生 fetch（由页面 bdms SDK 自动签名）发送普通/SSE 流式请求，并使用基于 Symbol 的拉取式缓冲桥回传 SSE 分片（避免 Playwright exposeFunction 在 fingerprint-chromium 144 下的 CDP binding 失效问题），空闲超时后自动关闭进程释放内存。
+ * @description 豆包按需非驻留浏览器请求服务，默认在 Windows 下采用屏幕外有头 fingerprint-chromium（可经系统设置切换无头），完整加载页面以采集 mssdk 签发的 msToken 并由 bdms SDK 自动签名 a_bogus，使用基于 Symbol 的拉取式缓冲桥回传 SSE 分片并输出结构化风控诊断日志，空闲超时后自动关闭进程释放内存。
  */
 
 import crypto from "crypto";
@@ -8,10 +8,15 @@ import { PassThrough } from "stream";
 import { chromium, Browser, BrowserContext, Page } from "playwright-core";
 import logger from "@/lib/logger.ts";
 import type { AccountContext } from "@/doubao/client.ts";
+import {
+    formatRiskControlDetail,
+    isDoubaoRiskControlError,
+    parseDoubaoRiskControlDetail,
+} from "@/doubao/risk-control.ts";
 
 const DEFAULT_DOUBAO_CHAT_URL = "https://www.doubao.com/chat/";
 const DEFAULT_USER_AGENT =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
 
 const FORBIDDEN_BROWSER_HEADERS = new Set([
     "cookie",
@@ -36,6 +41,7 @@ interface BrowserSession {
     lastUsed: number;
     activeRequests: number;
     cookieSignature: string;
+    msToken: string;
     streams: Map<string, ActiveStreamHandle>;
 }
 
@@ -51,6 +57,14 @@ export interface BrowserResponse {
     statusText: string;
     headers: Record<string, string>;
     data: any;
+}
+
+function deriveFingerprintSeed(key: string, explicitSeed?: string): string {
+    const trimmed = String(explicitSeed || "").trim();
+    if (/^\d+$/.test(trimmed)) return trimmed;
+    const hash = crypto.createHash("sha256").update(key || "doubao").digest();
+    const num = hash.readUInt32BE(0) % 2_000_000_000;
+    return String(Math.max(100000, num));
 }
 
 function buildCookieSignature(context: AccountContext): string {
@@ -72,6 +86,9 @@ function sanitizeBrowserHeaders(headers?: Record<string, any>): Record<string, s
             continue;
         }
         result[k] = String(v);
+    }
+    if (!Object.keys(result).some((k) => k.toLowerCase() === "content-type")) {
+        result["Content-Type"] = "application/json";
     }
     return result;
 }
@@ -107,6 +124,7 @@ function buildCookiesForDoubao(context: AccountContext) {
 
 class DoubaoBrowserService {
     private browser: Browser | null = null;
+    private currentHeadless: boolean | null = null;
     private launchPromise: Promise<Browser> | null = null;
     private sessions = new Map<string, BrowserSession>();
     private contextInitPromises = new Map<string, Promise<BrowserSession>>();
@@ -122,6 +140,14 @@ class DoubaoBrowserService {
         }
     }
 
+    private getTotalActiveRequests(): number {
+        let total = 0;
+        for (const s of this.sessions.values()) {
+            total += s.activeRequests;
+        }
+        return total;
+    }
+
     private async getIdleCloseMs(): Promise<number> {
         try {
             const { default: AccountManager } = await import("@/lib/account-manager.ts");
@@ -131,6 +157,19 @@ class DoubaoBrowserService {
         } catch {
             return 60_000;
         }
+    }
+
+    private async getHeadlessSetting(): Promise<boolean> {
+        try {
+            const { default: AccountManager } = await import("@/lib/account-manager.ts");
+            const value = AccountManager.getSettings().doubaoBrowserHeadless;
+            if (typeof value === "boolean") {
+                return value;
+            }
+        } catch {
+            // fallback below
+        }
+        return process.platform !== "win32";
     }
 
     private scheduleIdleCleanup(delayMs: number) {
@@ -153,9 +192,22 @@ class DoubaoBrowserService {
         }
     }
 
-    private async getBrowser(executableHint?: string): Promise<Browser> {
+    private async getBrowser(executableHint?: string, fingerprintSeed?: string): Promise<Browser> {
+        const wantHeadless = await this.getHeadlessSetting();
         if (this.browser && this.browser.isConnected()) {
-            return this.browser;
+            if (this.currentHeadless === wantHeadless || this.getTotalActiveRequests() > 0) {
+                return this.browser;
+            }
+            logger.info(
+                `[DoubaoBrowserService] 检测到无头模式配置变更 (${this.currentHeadless} -> ${wantHeadless})，重启浏览器实例`
+            );
+            const oldBrowser = this.browser;
+            this.browser = null;
+            this.currentHeadless = null;
+            for (const s of [...this.sessions.values()]) {
+                await this.closeSession(s);
+            }
+            await oldBrowser.close().catch(() => {});
         }
         if (this.launchPromise) {
             return this.launchPromise;
@@ -168,26 +220,42 @@ class DoubaoBrowserService {
             ]);
             const configuredPath = executableHint || AccountManager.getSettings().browserExecutablePath || "";
             const executablePath = BrowserProfileManager.resolveExecutablePath(configuredPath);
+            const seed = deriveFingerprintSeed("doubao-browser", fingerprintSeed);
+            const modeLabel = wantHeadless ? "headless" : "headed-offscreen";
 
-            logger.info(`[DoubaoBrowserService] 按需启动无头 Chromium: ${executablePath}`);
+            const args = [
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-blink-features=AutomationControlled",
+                `--fingerprint=${seed}`,
+                "--fingerprint-platform=windows",
+                "--fingerprint-brand=Chrome",
+                ...(wantHeadless
+                    ? [
+                          "--headless=new",
+                          "--disable-dev-shm-usage",
+                          ...(process.platform !== "win32" ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
+                      ]
+                    : ["--window-position=-2400,-2400", "--window-size=1280,720"]),
+            ];
+
+            logger.info(`[DoubaoBrowserService] 按需启动 fingerprint-chromium (${modeLabel}, seed=${seed}): ${executablePath}`);
             const browser = await chromium.launch({
                 executablePath,
-                headless: true,
-                args: [
-                    "--disable-gpu",
-                    "--disable-dev-shm-usage",
-                    "--disable-blink-features=AutomationControlled",
-                    ...(process.platform !== "win32" ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
-                ],
+                headless: wantHeadless,
+                ignoreDefaultArgs: ["--enable-automation"],
+                args,
             });
             browser.on("disconnected", () => {
                 if (this.browser === browser) {
                     this.browser = null;
+                    this.currentHeadless = null;
                 }
                 this.sessions.clear();
             });
             this.browser = browser;
-            logger.success("[DoubaoBrowserService] 无头 Chromium 启动完成");
+            this.currentHeadless = wantHeadless;
+            logger.success(`[DoubaoBrowserService] fingerprint-chromium 启动完成 (${modeLabel})`);
             return browser;
         })();
 
@@ -217,15 +285,19 @@ class DoubaoBrowserService {
     private async getOrCreateSession(context: AccountContext): Promise<BrowserSession> {
         const key = context.accountId || context.token || "default";
         const cookieSignature = buildCookieSignature(context);
+        const wantHeadless = await this.getHeadlessSetting();
         const existing = this.sessions.get(key);
 
         if (existing && !existing.page.isClosed()) {
-            if (existing.cookieSignature === cookieSignature || existing.activeRequests > 0) {
+            const modeMatches = this.currentHeadless === wantHeadless || this.getTotalActiveRequests() > 0;
+            if (modeMatches && (existing.cookieSignature === cookieSignature || existing.activeRequests > 0)) {
                 existing.lastUsed = Date.now();
                 return existing;
             }
-            logger.info(`[DoubaoBrowserService] 检测到账号 [${key}] Cookie 已更新，重建上下文`);
-            await this.closeSession(existing);
+            if (modeMatches) {
+                logger.info(`[DoubaoBrowserService] 检测到账号 [${key}] Cookie 已更新，重建上下文`);
+                await this.closeSession(existing);
+            }
         } else if (existing) {
             this.sessions.delete(key);
         }
@@ -236,7 +308,8 @@ class DoubaoBrowserService {
         }
 
         const initPromise = (async () => {
-            const browser = await this.getBrowser(context.browserExecutablePath);
+            const seed = deriveFingerprintSeed(key, context.browserFingerprintSeed);
+            const browser = await this.getBrowser(context.browserExecutablePath, seed);
             const browserContext = await browser.newContext({
                 userAgent: context.userAgent || DEFAULT_USER_AGENT,
                 viewport: { width: 1280, height: 720 },
@@ -245,7 +318,7 @@ class DoubaoBrowserService {
             });
 
             const localStorageSeed = context.browserStorageState?.localStorage || {};
-            await browserContext.addInitScript((seed: Record<string, string>) => {
+            await browserContext.addInitScript((lsSeed: Record<string, string>) => {
                 try {
                     Object.defineProperty(navigator, "webdriver", {
                         get: () => undefined,
@@ -255,7 +328,7 @@ class DoubaoBrowserService {
                 }
                 try {
                     if (location.hostname.endsWith("doubao.com")) {
-                        for (const [k, v] of Object.entries(seed || {})) {
+                        for (const [k, v] of Object.entries(lsSeed || {})) {
                             if (v !== undefined && v !== null) {
                                 localStorage.setItem(k, String(v));
                             }
@@ -265,15 +338,6 @@ class DoubaoBrowserService {
                     // ignore
                 }
             }, localStorageSeed);
-
-            // 资源瘦身：阻止图片、媒体、字体、样式表加载，放行 document/script/xhr/fetch 供 bdms SDK 正常签名
-            await browserContext.route("**/*", (route, req) => {
-                const type = req.resourceType();
-                if (type === "image" || type === "media" || type === "font" || type === "stylesheet") {
-                    return route.abort();
-                }
-                return route.continue();
-            });
 
             const cookiesToAdd = buildCookiesForDoubao(context);
             if (cookiesToAdd.length > 0) {
@@ -288,8 +352,25 @@ class DoubaoBrowserService {
                 lastUsed: Date.now(),
                 activeRequests: 0,
                 cookieSignature,
+                msToken: context.msToken || "",
                 streams: new Map<string, ActiveStreamHandle>(),
             };
+
+            // 自动捕获与轮换 mssdk 签发的真实 msToken（不拦截任何静态资源以保留完整环境指纹）
+            page.on("response", (res) => {
+                try {
+                    const resUrl = res.url();
+                    const xMsToken = res.headers()["x-ms-token"];
+                    if (!xMsToken) return;
+                    if (resUrl.includes("mssdk.bytedance.com") && xMsToken.length >= 120) {
+                        session.msToken = xMsToken;
+                    } else if (resUrl.includes("/chat/completion") && xMsToken.length >= 140) {
+                        session.msToken = xMsToken;
+                    }
+                } catch {
+                    // ignore
+                }
+            });
 
             page.once("close", () => {
                 for (const handle of [...session.streams.values()]) {
@@ -302,24 +383,34 @@ class DoubaoBrowserService {
                 this.sessions.delete(key);
             });
 
+            const modeLabel = this.currentHeadless ? "headless" : "headed-offscreen";
             try {
-                logger.info(`[DoubaoBrowserService] 正在为账号 [${key}] 加载豆包页面环境...`);
+                logger.info(`[DoubaoBrowserService] 正在为账号 [${key}] 加载豆包完整页面环境 (${modeLabel})...`);
                 await page.goto(DEFAULT_DOUBAO_CHAT_URL, {
                     waitUntil: "domcontentloaded",
                     timeout: 30_000,
                 });
                 const startWait = Date.now();
-                while (Date.now() - startWait < 2500) {
-                    const ready = await page
-                        .evaluate(() => {
-                            const w = window as any;
-                            return Boolean(w.bdms || w.byted_acrawler || document.readyState === "complete");
-                        })
+                while (Date.now() - startWait < 15_000) {
+                    const hasBdms = await page
+                        .evaluate(() => typeof (window as any).bdms !== "undefined")
                         .catch(() => false);
-                    if (ready) break;
-                    await page.waitForTimeout(200);
+                    if (hasBdms && session.msToken) {
+                        break;
+                    }
+                    await page.waitForTimeout(250);
                 }
-                logger.info(`[DoubaoBrowserService] 账号 [${key}] 页面环境已就绪`);
+                try {
+                    await page.mouse.move(400, 400);
+                    await page.mouse.move(620, 480, { steps: 5 });
+                } catch {
+                    // ignore
+                }
+                logger.info(
+                    `[DoubaoBrowserService] 账号 [${key}] 页面环境已就绪 (mode=${modeLabel}, msToken=${
+                        session.msToken ? `len(${session.msToken.length})` : "none"
+                    })`
+                );
             } catch (err: any) {
                 logger.warn(`[DoubaoBrowserService] 页面加载超时或异常，尝试继续执行 fetch: ${err?.message || err}`);
             }
@@ -343,6 +434,22 @@ class DoubaoBrowserService {
         options: BrowserRequestOptions = {}
     ): Promise<BrowserResponse> {
         const session = await this.getOrCreateSession(context);
+        let finalUrl = url;
+        let msTokenLen = 0;
+        try {
+            const urlObj = new URL(url);
+            const existingMs = urlObj.searchParams.get("msToken");
+            if (!existingMs && session.msToken) {
+                urlObj.searchParams.set("msToken", session.msToken);
+                finalUrl = urlObj.toString();
+                msTokenLen = session.msToken.length;
+            } else if (existingMs) {
+                msTokenLen = existingMs.length;
+            }
+        } catch {
+            // keep original url
+        }
+
         const safeHeaders = sanitizeBrowserHeaders(options.headers);
         const bodyStr =
             options.data === undefined || options.data === null
@@ -352,13 +459,28 @@ class DoubaoBrowserService {
                 : JSON.stringify(options.data);
         const upperMethod = (method || "GET").toUpperCase();
         const timeoutMs = Math.max(5000, Number(options.timeout || 60_000));
+        const modeLabel = this.currentHeadless ? "headless" : "headed-offscreen";
+        const pathname = (() => {
+            try {
+                return new URL(finalUrl).pathname;
+            } catch {
+                return finalUrl;
+            }
+        })();
+
+        logger.info(
+            `[DoubaoBrowserService] 发起浏览器请求 ${upperMethod} ${pathname} (mode=${modeLabel}, msToken=${
+                msTokenLen > 0 ? `len(${msTokenLen})` : "none"
+            })`
+        );
 
         if (options.responseType === "stream") {
-            return this.executeStreamRequest(session, upperMethod, url, safeHeaders, bodyStr, timeoutMs);
+            return this.executeStreamRequest(session, upperMethod, finalUrl, safeHeaders, bodyStr, timeoutMs);
         }
 
         session.activeRequests++;
         session.lastUsed = Date.now();
+        const startedAt = Date.now();
         try {
             const response = await session.page.evaluate(
                 async ({ reqUrl, reqMethod, reqHeaders, reqBody }) => {
@@ -386,13 +508,20 @@ class DoubaoBrowserService {
                         return { error: err?.message || String(err) };
                     }
                 },
-                { reqUrl: url, reqMethod: upperMethod, reqHeaders: safeHeaders, reqBody: bodyStr }
+                { reqUrl: finalUrl, reqMethod: upperMethod, reqHeaders: safeHeaders, reqBody: bodyStr }
             );
 
             if ((response as any)?.error) {
                 throw new Error(`[DoubaoBrowserService] Browser fetch failed: ${(response as any).error}`);
             }
-            return response as BrowserResponse;
+            const res = response as BrowserResponse;
+            if (isDoubaoRiskControlError(res.data, res.status)) {
+                const detail = parseDoubaoRiskControlDetail(res.data, res.status);
+                logger.warn(
+                    `[DoubaoBrowserService] 浏览器请求命中风控 (+${Date.now() - startedAt}ms): ${formatRiskControlDetail(detail)}`
+                );
+            }
+            return res;
         } finally {
             session.activeRequests = Math.max(0, session.activeRequests - 1);
             session.lastUsed = Date.now();
@@ -411,6 +540,7 @@ class DoubaoBrowserService {
     ): Promise<BrowserResponse> {
         const reqId = `req_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`;
         const stream = new PassThrough();
+        const startedAt = Date.now();
 
         session.activeRequests++;
         session.lastUsed = Date.now();
@@ -588,6 +718,8 @@ class DoubaoBrowserService {
 
         // 异步事件驱动拉取浏览器内缓冲区（无 exposeFunction、零轮询延迟）
         const deadline = Date.now() + timeoutMs;
+        let headBuffer = "";
+        let headDecisionLogged = false;
         (async () => {
             try {
                 while (!cancelled && !stream.destroyed) {
@@ -624,6 +756,23 @@ class DoubaoBrowserService {
                     }, reqId);
 
                     for (const chunk of batch.chunks) {
+                        if (!headDecisionLogged && chunk) {
+                            headBuffer += chunk;
+                            if (isDoubaoRiskControlError(headBuffer, meta.status)) {
+                                headDecisionLogged = true;
+                                const detail = parseDoubaoRiskControlDetail(headBuffer, meta.status);
+                                logger.warn(
+                                    `[DoubaoBrowserService] 浏览器请求命中风控 (+${Date.now() - startedAt}ms): ${formatRiskControlDetail(detail)}`
+                                );
+                            } else if (headBuffer.includes("SSE_ACK")) {
+                                headDecisionLogged = true;
+                                logger.info(
+                                    `[DoubaoBrowserService] 浏览器请求已通过风控校验 (+${Date.now() - startedAt}ms, SSE_ACK)`
+                                );
+                            } else if (headBuffer.length > 4096) {
+                                headDecisionLogged = true;
+                            }
+                        }
                         if (!stream.destroyed && chunk) {
                             stream.write(chunk);
                         }
@@ -671,6 +820,7 @@ class DoubaoBrowserService {
         if (this.sessions.size === 0 && this.contextInitPromises.size === 0 && this.browser && !this.launchPromise) {
             const browserToClose = this.browser;
             this.browser = null;
+            this.currentHeadless = null;
             logger.info("[DoubaoBrowserService] 无活跃请求，自动关闭 Chromium 进程释放内存");
             await browserToClose.close().catch((err: any) => {
                 logger.warn(`[DoubaoBrowserService] 关闭 Chromium 进程失败: ${err?.message || err}`);

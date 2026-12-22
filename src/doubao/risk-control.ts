@@ -104,9 +104,120 @@ function hasDecisiveNonRiskSseEvent(text: string): boolean {
     return false;
 }
 
+export interface DoubaoRiskControlDetail {
+    status?: number;
+    errorCode?: string | number;
+    errorMsg?: string;
+    from?: string;
+    type?: string;
+    subtype?: string;
+    verifyScene?: string;
+    logId?: string;
+    rawSnippet?: string;
+}
+
+function payloadToString(payloadOrText: any): string {
+    if (payloadOrText === undefined || payloadOrText === null) return "";
+    if (typeof payloadOrText === "string") return payloadOrText;
+    if (Buffer.isBuffer(payloadOrText)) return payloadOrText.toString("utf8");
+    try {
+        return JSON.stringify(payloadOrText);
+    } catch {
+        return String(payloadOrText);
+    }
+}
+
+function extractRiskJsonObject(payloadOrText: any, rawText: string): any | null {
+    if (payloadOrText && typeof payloadOrText === "object" && !Buffer.isBuffer(payloadOrText)) {
+        return payloadOrText;
+    }
+    const trimmed = rawText.trim();
+    if (!trimmed) return null;
+    try {
+        return JSON.parse(trimmed);
+    } catch {
+        // SSE text: scan data lines for risk-control payload
+    }
+    const lines = rawText.split(/\r?\n/);
+    for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const jsonStr = line.slice(5).trim();
+        if (!jsonStr) continue;
+        if (!isDoubaoRiskControlError(jsonStr)) continue;
+        try {
+            return JSON.parse(jsonStr);
+        } catch {
+            // continue
+        }
+    }
+    return null;
+}
+
+/**
+ * 解析风控响应或 SSE 错误块中的结构化明细（含 extra.decision 嵌套字段）
+ */
+export function parseDoubaoRiskControlDetail(
+    payloadOrText: any,
+    status?: number
+): DoubaoRiskControlDetail | null {
+    if (!isDoubaoRiskControlError(payloadOrText, status)) {
+        return null;
+    }
+    const rawText = payloadToString(payloadOrText);
+    const detail: DoubaoRiskControlDetail = {
+        status,
+        rawSnippet: rawText ? rawText.replace(/\s+/g, " ").trim().slice(0, 240) : undefined,
+    };
+
+    const obj = extractRiskJsonObject(payloadOrText, rawText);
+    if (obj && typeof obj === "object") {
+        detail.errorCode = obj.error_code ?? obj.code;
+        detail.errorMsg = obj.error_msg ?? obj.message ?? obj.msg;
+        const rawDecision = obj?.extra?.decision;
+        if (rawDecision) {
+            let decision: any = rawDecision;
+            if (typeof rawDecision === "string") {
+                try {
+                    decision = JSON.parse(rawDecision);
+                } catch {
+                    decision = null;
+                }
+            }
+            if (decision && typeof decision === "object") {
+                if (decision.from) detail.from = String(decision.from);
+                if (decision.type) detail.type = String(decision.type);
+                if (decision.subtype) detail.subtype = String(decision.subtype);
+                if (decision.verify_scene) detail.verifyScene = String(decision.verify_scene);
+                if (decision.log_id) detail.logId = String(decision.log_id);
+            }
+        }
+    }
+    return detail;
+}
+
+/**
+ * 将结构化风控详情格式化为单行可读诊断日志
+ */
+export function formatRiskControlDetail(detail: DoubaoRiskControlDetail | null | undefined): string {
+    if (!detail) return "";
+    const parts: string[] = [];
+    if (detail.errorCode !== undefined && detail.errorCode !== "") parts.push(`code=${detail.errorCode}`);
+    if (detail.errorMsg) parts.push(`msg="${detail.errorMsg}"`);
+    if (detail.from) parts.push(`from=${detail.from}`);
+    if (detail.type) parts.push(`type=${detail.type}`);
+    if (detail.subtype) parts.push(`subtype=${detail.subtype}`);
+    if (detail.verifyScene) parts.push(`scene=${detail.verifyScene}`);
+    if (detail.logId) parts.push(`log_id=${detail.logId}`);
+    if (parts.length > 0) return parts.join(" ");
+    if (detail.status === 429) return "HTTP 429";
+    return detail.rawSnippet || "risk control detected";
+}
+
 export interface StreamPeekResult {
     isRiskControl: boolean;
     reason?: string;
+    detail?: DoubaoRiskControlDetail;
+    elapsedMs?: number;
     replayStream: PassThrough;
 }
 
@@ -119,13 +230,17 @@ export async function peekStreamForRiskControl(
     status: number,
     peekTimeoutMs: number = DEFAULT_PEEK_TIMEOUT_MS
 ): Promise<StreamPeekResult> {
+    const startAt = Date.now();
     if (status === 429) {
         if (typeof (rawStream as any)?.destroy === "function") {
             (rawStream as any).destroy();
         }
+        const detail = parseDoubaoRiskControlDetail("", status) || { status };
         return {
             isRiskControl: true,
-            reason: "HTTP 429",
+            reason: formatRiskControlDetail(detail) || "HTTP 429",
+            detail,
+            elapsedMs: Date.now() - startAt,
             replayStream: new PassThrough(),
         };
     }
@@ -169,20 +284,24 @@ export async function peekStreamForRiskControl(
             }
             resolve({
                 isRiskControl: false,
+                elapsedMs: Date.now() - startAt,
                 replayStream,
             });
         };
 
-        const finishAsRisk = (reason: string) => {
+        const finishAsRisk = (text: string) => {
             if (settled) return;
             settled = true;
             detach();
             if (typeof (rawStream as any)?.destroy === "function") {
                 (rawStream as any).destroy();
             }
+            const detail = parseDoubaoRiskControlDetail(text, status) || undefined;
             resolve({
                 isRiskControl: true,
-                reason,
+                reason: formatRiskControlDetail(detail) || "SSE/body risk control detected",
+                detail,
+                elapsedMs: Date.now() - startAt,
                 replayStream: new PassThrough(),
             });
         };
@@ -195,7 +314,7 @@ export async function peekStreamForRiskControl(
             const text = Buffer.concat(chunks).toString("utf8");
 
             if (isDoubaoRiskControlError(text)) {
-                finishAsRisk("SSE/body risk control detected");
+                finishAsRisk(text);
                 return;
             }
             if (hasDecisiveNonRiskSseEvent(text) || totalBytes > MAX_PEEK_BYTES) {
@@ -207,7 +326,7 @@ export async function peekStreamForRiskControl(
             if (settled) return;
             const text = Buffer.concat(chunks).toString("utf8");
             if (isDoubaoRiskControlError(text)) {
-                finishAsRisk("SSE/body risk control detected");
+                finishAsRisk(text);
             } else {
                 finishAsNormal(true);
             }

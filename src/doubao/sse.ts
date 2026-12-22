@@ -1,6 +1,6 @@
 /**
  * @file sse.ts
- * @description 豆包新版 SSE（/chat/completion）事件流纯函数解析器，提供会话 ID 提取、上限提示检测、图片创建块去重提取及统一事件解包。
+ * @description 豆包新版 SSE（/chat/completion）事件流纯函数解析器，提供会话 ID 提取、上限提示检测、旧版 2074 (creation_block) 与新版 10084 (rich_media_layout_block) 无水印原图去重提取及统一事件解包。
  */
 
 import _ from "lodash";
@@ -70,6 +70,23 @@ export function extractImageUrlsFromCreations(
 }
 
 /**
+ * 从 rich_media_layout_block (block_type: 10084) 中提取无水印原图地址并按 key 去重
+ */
+export function extractImageUrlsFromRichMedia(
+    richMediaBlock: any,
+    emittedImageKeys: Set<string>,
+    onMeta?: (meta: { placeholderModel?: string }) => void
+): string[] {
+    if (!richMediaBlock || !Array.isArray(richMediaBlock.media)) {
+        return [];
+    }
+    const creations = richMediaBlock.media
+        .map((item: any) => item?.creation)
+        .filter(Boolean);
+    return extractImageUrlsFromCreations({ creations }, emittedImageKeys, onMeta);
+}
+
+/**
  * 解析豆包新版 /chat/completion SSE 事件；若非新版事件名则返回 null 交由旧版协议分支处理
  */
 export function parseNewSseEvent(
@@ -77,7 +94,7 @@ export function parseNewSseEvent(
     rawResult: any,
     emittedImageKeys: Set<string> = new Set<string>()
 ): ParsedNewSseEvent | null {
-    if (eventName === "SSE_HEARTBEAT" || eventName === "DOWNLINK_CMD") {
+    if (eventName === "SSE_HEARTBEAT" || eventName === "DOWNLINK_CMD" || eventName === "STREAM_TIMEOUT_CONTROL") {
         return { ignore: true, imageUrls: [] };
     }
 
@@ -159,6 +176,13 @@ export function parseNewSseEvent(
                                     if (meta.placeholderModel) placeholderModel = meta.placeholderModel;
                                 })
                             );
+                        } else if (blockType === 10084) {
+                            const richMediaBlock = block?.content?.rich_media_layout_block || block?.content;
+                            imageUrls.push(
+                                ...extractImageUrlsFromRichMedia(richMediaBlock, emittedImageKeys, (meta) => {
+                                    if (meta.placeholderModel) placeholderModel = meta.placeholderModel;
+                                })
+                            );
                         } else {
                             const chunkText = block?.content?.text_block?.text;
                             if (typeof chunkText === "string" && chunkText) {
@@ -199,6 +223,16 @@ export function parseNewSseEvent(
                                     blockInfo?.BlockContent?.content?.creation_block || blockInfo?.BlockContent?.content;
                                 imageUrls.push(
                                     ...extractImageUrlsFromCreations(creationsPayload, emittedImageKeys, (meta) => {
+                                        if (!placeholderModel && meta.placeholderModel) {
+                                            placeholderModel = meta.placeholderModel;
+                                        }
+                                    })
+                                );
+                            } else if (blockInfo?.BlockType === 10084) {
+                                const richMediaBlock =
+                                    blockInfo?.BlockContent?.content?.rich_media_layout_block || blockInfo?.BlockContent?.content;
+                                imageUrls.push(
+                                    ...extractImageUrlsFromRichMedia(richMediaBlock, emittedImageKeys, (meta) => {
                                         if (!placeholderModel && meta.placeholderModel) {
                                             placeholderModel = meta.placeholderModel;
                                         }

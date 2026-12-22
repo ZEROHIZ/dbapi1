@@ -165,7 +165,8 @@ preloadTemplates().then(() => {
                 browserProbeHeadless: true,
                 browserExecutablePath: '',
                 doubaoRequestMode: 'auto',
-                doubaoBrowserIdleCloseSeconds: 60
+                doubaoBrowserIdleCloseSeconds: 60,
+                doubaoBrowserHeadless: false
             });
             const policies = ref([]);
 
@@ -1450,6 +1451,10 @@ preloadTemplates().then(() => {
                             setRes.data && setRes.data.doubaoBrowserIdleCloseSeconds !== undefined && setRes.data.doubaoBrowserIdleCloseSeconds !== null
                                 ? Number(setRes.data.doubaoBrowserIdleCloseSeconds)
                                 : 60,
+                        doubaoBrowserHeadless:
+                            setRes.data && typeof setRes.data.doubaoBrowserHeadless === 'boolean'
+                                ? setRes.data.doubaoBrowserHeadless
+                                : false,
                     };
                     policies.value = polRes.data || [];
                     providers.value = provRes.data || [];

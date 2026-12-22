@@ -172,6 +172,7 @@ export interface Settings {
   videoViolationKeywords?: string;
   doubaoRequestMode?: DoubaoRequestMode;
   doubaoBrowserIdleCloseSeconds?: number;
+  doubaoBrowserHeadless?: boolean;
 }
 
 const STORED_BROWSER_COOKIE_NAMES = new Set([
@@ -298,6 +299,7 @@ class AccountManager extends EventEmitter {
     videoViolationKeywords: "版权限制, 涉及版权, 可能涉及版权, 版权保护, 版权, 疑似包含侵权, 侵权 / 违规, 侵权, 违规, 换个主题再试试, 无法返回该内容, 生成额度未扣除, 出于肖像保护考虑, 不支持上传真实人脸, 真实人脸素材, 敏感内容, 涉及违规",
     doubaoRequestMode: "auto",
     doubaoBrowserIdleCloseSeconds: 60,
+    doubaoBrowserHeadless: process.platform !== "win32",
   };
 
   private saveQueue: Promise<void> = Promise.resolve();
@@ -573,6 +575,9 @@ class AccountManager extends EventEmitter {
         this.settings.doubaoBrowserIdleCloseSeconds = Number.isFinite(loadedIdleSeconds) && loadedIdleSeconds >= 0
           ? Math.floor(loadedIdleSeconds)
           : 60;
+        this.settings.doubaoBrowserHeadless = typeof this.settings.doubaoBrowserHeadless === "boolean"
+          ? this.settings.doubaoBrowserHeadless
+          : process.platform !== "win32";
         const rawItems = Array.isArray(this.settings.apiKeyItems) ? this.settings.apiKeyItems : [];
         const normalizedItems: ApiKeyItem[] = rawItems
           .filter((item: any) => item && typeof item.key === "string" && item.key.trim().length > 0)
@@ -620,6 +625,9 @@ class AccountManager extends EventEmitter {
       adminPassword: incomingPassword || previousPassword,
       doubaoRequestMode: normalizeDoubaoRequestMode(newSettings.doubaoRequestMode ?? this.settings.doubaoRequestMode),
       doubaoBrowserIdleCloseSeconds: resolvedIdleSeconds,
+      doubaoBrowserHeadless: typeof newSettings.doubaoBrowserHeadless === "boolean"
+        ? newSettings.doubaoBrowserHeadless
+        : (typeof this.settings.doubaoBrowserHeadless === "boolean" ? this.settings.doubaoBrowserHeadless : process.platform !== "win32"),
     };
     try {
       const settingsToSave: Settings = {
@@ -641,6 +649,7 @@ class AccountManager extends EventEmitter {
         videoViolationKeywords: this.settings.videoViolationKeywords,
         doubaoRequestMode: this.settings.doubaoRequestMode,
         doubaoBrowserIdleCloseSeconds: this.settings.doubaoBrowserIdleCloseSeconds,
+        doubaoBrowserHeadless: this.settings.doubaoBrowserHeadless,
       };
       await fs.writeJson(SETTINGS_FILE, settingsToSave, { spaces: 2 });
     } catch (e) {
@@ -1697,6 +1706,7 @@ class AccountManager extends EventEmitter {
     browserCookies: BrowserCookieSnapshot[];
     browserStorageState: BrowserStorageSnapshot;
     browserFingerprint?: BrowserFingerprintSnapshot;
+    browserFingerprintSeed: string;
     browserExecutablePath: string;
     webId: string;
     deviceId: string;
@@ -1738,6 +1748,7 @@ class AccountManager extends EventEmitter {
       browserCookies,
       browserStorageState,
       browserFingerprint: channelAcc?.browserFingerprint || linkedBrowserAcc?.browserFingerprint,
+      browserFingerprintSeed: String(channelAcc?.browserFingerprintSeed || linkedBrowserAcc?.browserFingerprintSeed || ""),
       browserExecutablePath: String(channelAcc?.browserExecutablePath || linkedBrowserAcc?.browserExecutablePath || ""),
       webId: String(channelAcc?.webId || linkedBrowserAcc?.webId || ""),
       deviceId: String(channelAcc?.deviceId || linkedBrowserAcc?.deviceId || ""),

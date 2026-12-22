@@ -1969,3 +1969,25 @@ if errorlevel 1 goto :fail
 ### 修复方案
 - 在 [src/doubao/browser-service.ts](file:///d:/daima/doubao-free-api-master/src/doubao/browser-service.ts) 中完全移除 `page.exposeFunction("__doubaoStreamBridge", ...)`。
 - 改为基于不可枚举 `Symbol.for("doubao.fetch.streams")` 的**事件驱动拉取式缓冲桥**：`page.evaluate` 发起 `fetch` 后直接返回响应头并在页面后台泵入 `ReadableStream` 分片，Node 端通过 Promise waiter 零延迟拉取分片写入 `PassThrough` 流，同时支持 `AbortController` 断流清理与零全局变量暴露。
+
+---
+
+## Bug #66: 豆包 3.51.0 `seedream_v55_flow` 切换为 `block_type: 10084` (`rich_media_layout_block`) 导致生图成功却报未返回图片 & 浏览器 fetch 缺 `Content-Type` 报 403
+
+**日期**：2026-12-22
+
+### 问题描述
+1. 无风控账号请求 `Seedream 5.5` 时，上游实际已生成图片（`req_key=seedream_v55_flow`，网页会话可见成图），但接口报 `RETRY_GENERATION_EMPTY: 图片生成流结束但未返回图片`。
+2. 浏览器上下文 `fetch` 请求缺少 `Content-Type: application/json`，触发 `HTTP 403 - {}`。
+
+### 根本原因
+1. 豆包新版（`pc_version=3.51.0` / `Agent-GeneralTask`）不再通过 `block_type: 2074` (`creation_block`) 下发生图结果，而是改用：
+   - `block_type: 10010` (`gen_image_block`)：仅含带水印预览缩略图；
+   - `block_type: 10084` (`rich_media_layout_block.media[].creation`)：包含 1536×1536 无水印原图 `image_ori_raw.url`。
+   原 `src/doubao/sse.ts` 仅解析 `block_type === 2074`，因此完全漏掉了新块。
+2. `DOUBAO_FAKE_HEADERS` 未显式设置 `Content-Type: application/json`，导致浏览器原生 `fetch` 发送了 `text/plain;charset=UTF-8`。
+
+### 修复方案
+- 在 [src/doubao/sse.ts](file:///d:/daima/doubao-free-api-master/src/doubao/sse.ts) 新增 `extractImageUrlsFromRichMedia()`，同时兼容 `block_type === 2074` 与 `block_type === 10084`（含 `creation_full_content`），优先提取 `image_ori_raw.url` 并按 `key` 去重，同时将 `STREAM_TIMEOUT_CONTROL` 纳入忽略控制事件。
+- 在 [src/doubao/client.ts](file:///d:/daima/doubao-free-api-master/src/doubao/client.ts) 与 [src/doubao/browser-service.ts](file:///d:/daima/doubao-free-api-master/src/doubao/browser-service.ts) 补齐 `Content-Type: application/json`、`DOUBAO_PC_VERSION = "3.51.0"` 与 URL 查询参数 `fp`。
+- 在 [tests/unit/sse.test.ts](file:///d:/daima/doubao-free-api-master/tests/unit/sse.test.ts) 补充 `block_type: 10084` 真包解析与去重单元测试。

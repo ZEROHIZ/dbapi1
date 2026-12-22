@@ -188,3 +188,76 @@ test("parseNewSseEvent 识别推理块、错误事件、上限文本及 convId �
     assert.equal(extractConversationId('{"conversation_id":"38457164659088130"}'), "38457164659088130");
 });
 
+test("parseNewSseEvent 兼容新版 3.51.0 block_type 10084 (rich_media_layout_block) 无水印原图提取与去重", () => {
+    const emittedKeys = new Set<string>();
+    const watermarkedUrl = "https://p26-flow-imagex-sign.byteimg.com/tos-cn-i-a9rns2rl98/rc_gen_image/cat.png~tplv-a9rns2rl98-downsize_watermark_1_5_b.png";
+    const rawUrl = "https://p11-flow-imagex-sign.byteimg.com/tos-cn-i-a9rns2rl98/rc_gen_image/cat.png~tplv-a9rns2rl98-image_raw.png";
+
+    // 1. 忽略控制事件 STREAM_TIMEOUT_CONTROL
+    const timeoutCtrl = parseNewSseEvent("STREAM_TIMEOUT_CONTROL", { next_chunk_pending: 4201000 }, emittedKeys);
+    assert.equal(timeoutCtrl?.ignore, true);
+
+    // 2. 10010 (gen_image_block) 仅含带水印预览缩略图，不应被抢先提取
+    const genImgChunk = parseNewSseEvent("STREAM_CHUNK", {
+        patch_op: [
+            {
+                patch_value: {
+                    content_block: [
+                        {
+                            block_type: 10010,
+                            content: {
+                                gen_image_block: {
+                                    summary: "已完成图片生成",
+                                    images: [{ uri: watermarkedUrl, thumb_url: watermarkedUrl }],
+                                },
+                            },
+                        },
+                    ],
+                },
+            },
+        ],
+    }, emittedKeys);
+    assert.deepEqual(genImgChunk?.imageUrls, []);
+
+    // 3. 10084 (rich_media_layout_block) 含无水印原图 image_ori_raw，应正确提取并跨多次块去重
+    const richMediaPayload = {
+        patch_op: [
+            {
+                patch_value: {
+                    content_block: [
+                        {
+                            block_type: 10084,
+                            content: {
+                                rich_media_layout_block: {
+                                    media: [
+                                        {
+                                            type: 6,
+                                            creation: {
+                                                type: 1,
+                                                id: "40726479465871618",
+                                                image: {
+                                                    key: "tos-cn-i-a9rns2rl98/rc_gen_image/cat.png",
+                                                    image_thumb: { url: "https://thumb.example/cat.png" },
+                                                    image_ori: { url: "https://ori.example/cat.png" },
+                                                    image_ori_raw: { url: rawUrl },
+                                                    status: 2,
+                                                },
+                                            },
+                                        },
+                                    ],
+                                },
+                            },
+                        },
+                    ],
+                },
+            },
+        ],
+    };
+
+    const first = parseNewSseEvent("STREAM_CHUNK", richMediaPayload, emittedKeys);
+    assert.deepEqual(first?.imageUrls, [rawUrl]);
+
+    const duplicate = parseNewSseEvent("STREAM_CHUNK", richMediaPayload, emittedKeys);
+    assert.deepEqual(duplicate?.imageUrls, []);
+});
+
