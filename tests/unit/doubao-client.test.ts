@@ -1,0 +1,115 @@
+/**
+ * @file doubao-client.test.ts
+ * @description 豆包风控识别、完整 Cookie 合并、请求模式标准化及 SSE 响应流前置嗅探纯函数单元测试。
+ */
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { PassThrough } from "stream";
+import {
+    buildCookieHeader,
+    isDoubaoRiskControlError,
+    normalizeDoubaoRequestMode,
+    peekStreamForRiskControl,
+} from "../../src/doubao/risk-control.ts";
+
+async function readAll(stream: NodeJS.ReadableStream): Promise<string> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8"));
+    }
+    return Buffer.concat(chunks).toString("utf8");
+}
+
+test("buildCookieHeader 合并浏览器 Cookie、按小写去重并强制以 token 覆盖 sessionid", () => {
+    const header = buildCookieHeader("new-token-123", [
+        { name: "ttwid", value: "abc" },
+        { name: "s_v_web_id", value: "verify_123" },
+        { name: "SessionId", value: "old-token" },
+        { name: "SESSIONID_SS", value: "old-ss" },
+        { name: "odin_tt", value: "odin-val" },
+    ]);
+
+    const pairs = header.split("; ");
+    const map = new Map(pairs.map((p) => {
+        const idx = p.indexOf("=");
+        return [p.slice(0, idx).toLowerCase(), p.slice(idx + 1)];
+    }));
+
+    assert.equal(map.get("ttwid"), "abc");
+    assert.equal(map.get("s_v_web_id"), "verify_123");
+    assert.equal(map.get("odin_tt"), "odin-val");
+    assert.equal(map.get("sessionid"), "new-token-123");
+    assert.equal(map.get("sessionid_ss"), "new-token-123");
+    assert.equal(pairs.filter((p) => p.toLowerCase().startsWith("sessionid=")).length, 1);
+    assert.equal(pairs.filter((p) => p.toLowerCase().startsWith("sessionid_ss=")).length, 1);
+});
+
+test("normalizeDoubaoRequestMode 规范化三档模式并默认回退为 auto", () => {
+    assert.equal(normalizeDoubaoRequestMode("protocol"), "protocol");
+    assert.equal(normalizeDoubaoRequestMode("BROWSER"), "browser");
+    assert.equal(normalizeDoubaoRequestMode(" auto "), "auto");
+    assert.equal(normalizeDoubaoRequestMode("unknown"), "auto");
+    assert.equal(normalizeDoubaoRequestMode(undefined), "auto");
+});
+
+test("isDoubaoRiskControlError 准确识别 710022004/shark_admin/verify 与 429 并排除无关错误", () => {
+    const realRiskPayload = {
+        error_code: 710022004,
+        error_msg: "rate limited",
+        extra: {
+            decision: JSON.stringify({
+                code: "10000",
+                from: "shark_admin",
+                type: "verify",
+                subtype: "semantic_reasoning",
+                verify_scene: "doubao_message_web",
+            }),
+        },
+    };
+    assert.equal(isDoubaoRiskControlError(realRiskPayload), true);
+    assert.equal(isDoubaoRiskControlError("ok", 429), true);
+    assert.equal(
+        isDoubaoRiskControlError('Internal-ErrorX:code=710012000 message=[user invalid] Invalid User ID', 200),
+        false
+    );
+    assert.equal(
+        isDoubaoRiskControlError('event: SSE_ACK\ndata: {"ack_client_meta":{"conversation_id":"123"}}\n\n', 200),
+        false
+    );
+});
+
+test("peekStreamForRiskControl 拦截含 STREAM_ERROR 710022004 的风控流", async () => {
+    const raw = new PassThrough();
+    const peekPromise = peekStreamForRiskControl(raw, "text/event-stream", 200, 1000);
+    raw.write(
+        'event: STREAM_ERROR\ndata: {"error_code":710022004,"error_msg":"rate limited","extra":{"decision":"{\\"from\\":\\"shark_admin\\",\\"type\\":\\"verify\\"}"}}\n\n'
+    );
+
+    const res = await peekPromise;
+    assert.equal(res.isRiskControl, true);
+});
+
+test("peekStreamForRiskControl 对正常 SSE 流零字节丢失重放", async () => {
+    const raw = new PassThrough();
+    const part1 = "event: SSE_HEARTBEAT\ndata: {}\n\n";
+    const part2 = 'event: SSE_ACK\ndata: {"ack_client_meta":{"conversation_id":"999"}}\n\n';
+    const part3 = 'event: STREAM_MSG_NOTIFY\ndata: {"content":"hello"}\n\n';
+
+    const peekPromise = peekStreamForRiskControl(raw, "text/event-stream", 200, 1000);
+    raw.write(part1);
+    raw.write(part2);
+
+    const res = await peekPromise;
+    assert.equal(res.isRiskControl, false);
+
+    // 后续分片仍应完整流向 replayStream
+    setImmediate(() => {
+        raw.write(part3);
+        raw.end();
+    });
+
+    const full = await readAll(res.replayStream);
+    assert.equal(full, part1 + part2 + part3);
+});
+

@@ -163,7 +163,9 @@ preloadTemplates().then(() => {
                 imageGenerationDelayMs: 3000,
                 browserProbeIntervalMinutes: 720,
                 browserProbeHeadless: true,
-                browserExecutablePath: ''
+                browserExecutablePath: '',
+                doubaoRequestMode: 'auto',
+                doubaoBrowserIdleCloseSeconds: 60
             });
             const policies = ref([]);
 
@@ -1440,7 +1442,15 @@ preloadTemplates().then(() => {
                     models.value = modRes.data || [];
                     browserAccounts.value = browserRes.data || [];
                     jimengModels.value = jimengRes.data || [];
-                    settings.value = setRes.data || settings.value;
+                    settings.value = {
+                        ...settings.value,
+                        ...(setRes.data || {}),
+                        doubaoRequestMode: (setRes.data && setRes.data.doubaoRequestMode) || 'auto',
+                        doubaoBrowserIdleCloseSeconds:
+                            setRes.data && setRes.data.doubaoBrowserIdleCloseSeconds !== undefined && setRes.data.doubaoBrowserIdleCloseSeconds !== null
+                                ? Number(setRes.data.doubaoBrowserIdleCloseSeconds)
+                                : 60,
+                    };
                     policies.value = polRes.data || [];
                     providers.value = provRes.data || [];
                     if (authRes && authRes.data) authInfo.value = authRes.data;

@@ -1,3 +1,8 @@
+/**
+ * @file browser-profile-manager.ts
+ * @description 浏览器登录档案管理器，负责拉起 fingerprint-chromium、采集并持久化完整认证与风控 Cookie/LocalStorage/指纹、以及探活同步。
+ */
+
 import crypto from "crypto";
 import path from "path";
 import { execFile, spawn } from "child_process";
@@ -29,6 +34,20 @@ const STORED_BROWSER_COOKIE_NAMES = new Set([
   "uid_tt",
   "uid_tt_ss",
   "ttwid",
+  "s_v_web_id",
+  "odin_tt",
+  "passport_csrf_token",
+  "passport_csrf_token_default",
+  "x-web-secsdk-uid",
+  "csrf_token",
+  "msToken",
+  "n_mh",
+  "_bd_ticket_crypt_cookie",
+  "x_tt_token",
+  "sid_ucp_v1",
+  "ssid_ucp_v1",
+  "store-region",
+  "store-region-src",
 ]);
 const STORED_LOCAL_STORAGE_KEYS = [
   "samantha_web_web_id",
@@ -624,7 +643,7 @@ class BrowserProfileManager {
     );
   }
 
-  private resolveExecutablePath(browserPath: string) {
+  public resolveExecutablePath(browserPath: string) {
     const trimmedPath = (browserPath || "").trim();
 
     if (trimmedPath) {

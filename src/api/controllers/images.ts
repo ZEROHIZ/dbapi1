@@ -17,6 +17,7 @@ import {
     AccountContext,
     DOUBAO_ASSISTANT_ID,
     DOUBAO_BOT_ID,
+    DOUBAO_DEFAULT_FP,
     doubaoRequest,
     getTokenLiveStatus,
     normalizeAccount,
@@ -327,7 +328,8 @@ async function prepareImageRequestPayload(
             collection_id: "",
             is_finish: "1",
             conversation_init_option: "{\"need_ack_conversation\":true}",
-            commerce_credit_config_enable: "0"
+            commerce_credit_config_enable: "0",
+            fp: context.fp || DOUBAO_DEFAULT_FP,
         }
     };
 

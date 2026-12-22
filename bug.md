@@ -1923,3 +1923,32 @@ if errorlevel 1 goto :fail
 2. **浏览器账号与渠道账号双向联动**：
    - 在 [src/lib/account-manager.ts](file:///d:/daima/doubao-free-api-master/src/lib/account-manager.ts) 新增 `syncBrowserAccountToLinkedChannels`，按 `sourceBrowserAccountId` 或同名同备注自动回写最新 `token`、`webId`、`deviceId`、`userId` 并清除限流冷却。
    - 在 `admin.ts` 的 `/sync-state`、`/probe` 路由与定时探活中自动触发同步，前端点击「添加到渠道」时若已存在关联账号则执行更新而非重复创建。
+
+---
+
+## Bug #64: 豆包协议风控 `710022004-rate limited` 缺少完整 Cookie/浏览器回退与账号池并发队列唤醒缺陷
+
+**日期**：2026-12-22
+
+### 问题描述
+1. 浏览器中同一账号可正常使用豆包，但通过协议直连（图片生成/对话/视频/豆包音乐）触发 `710022004-rate limited`（`shark_admin` / `type: "verify"` / `verify_scene: doubao_message_web`）。
+2. 并发请求时后台经常只看到约 2 个账号显示“繁忙”，其余账号看起来“空闲”却未被立即派发。
+
+### 根本原因
+1. **协议层 Cookie 与指纹缺失且无浏览器回退**：
+   - `browser-profile-manager.ts` 与 `account-manager.ts` 的 `STORED_BROWSER_COOKIE_NAMES` 仅保留 7 个基础 Cookie，丢弃了 `s_v_web_id`、`odin_tt`、`passport_csrf_token` 等风控 Cookie，且未同步至关联 API 渠道账号。
+   - `src/doubao/client.ts` 的 `generateCookie` 仅发送 `sessionid`/`sessionid_ss`；`images.ts` 请求 `/chat/completion` 未携带 `fp`。
+   - 缺少按需非驻留浏览器上下文（页面 `bdms` SDK 自动签名）回退能力及三档切换配置。
+2. **账号池调度与状态显示缺陷**：
+   - `AccountManager.processQueue()` 派发 1 个队列请求后直接 `return;`，导致多账号可用时不能在一次循环内派发所有可满足的等待请求。
+   - `markAccountRateLimited()` 与 `applyResponsePolicy()` 设置 `cooldownUntil` 后未调度到期唤醒定时器，`cooldownUntil` 过期时等待队列不会主动恢复派发。
+   - `getAccountsData()` 和 `getStats()` 未将 `status === IDLE && cooldownUntil > now` 映射为 `cooldown`，导致正在长冷却中的账号在 UI 上仍伪装成“空闲”。
+   - `acquireToken()` 重复编写了不完整的 `capableAccounts` 过滤逻辑，与 `isAccountSupportingModel()` 不一致。
+
+### 修复方案
+1. **补全风控 Cookie 持久化与同步**：扩展 `STORED_BROWSER_COOKIE_NAMES`，在 `syncBrowserAccountToLinkedChannels` 同步 `browserCookies`、`browserStorageState`、`browserFingerprint`、`browserExecutablePath`，并新增 `getResolvedBrowserAuth`。
+2. **新增纯风控识别与 SSE 前置嗅探模块 `src/doubao/risk-control.ts`**：提供 `buildCookieHeader`、`normalizeDoubaoRequestMode`、`isDoubaoRiskControlError` 与零字节丢失的 `peekStreamForRiskControl`。
+3. **新增按需非驻留浏览器服务 `src/doubao/browser-service.ts`**：仅在需要时懒启动无头 Chromium，复用页面内 `fetch`（由 `bdms` SDK 自动签名）及单个 `__doubaoStreamBridge` 转发 SSE 流，空闲超过 `doubaoBrowserIdleCloseSeconds`（默认 60s，可设为 0 用完即关）自动关闭进程释放内存。
+4. **公共客户端与系统设置接入三档模式**：在 `src/doubao/client.ts` 支持 `auto`（默认协议，风控自动切浏览器重试）/ `protocol` / `browser`，`images.ts` 与 `chat.ts` 使用动态 `fp`；在 `settings.html` 与 `admin.js` 增加「豆包请求模式」和「浏览器空闲自动关闭 (秒)」配置。
+5. **修复账号池并发与冷却显示**：`processQueue()` 改为 `i--` 连续派发，新增 `scheduleQueueWakeupAt()` 到期唤醒，统一 `acquireToken` 复用 `isAccountSupportingModel()`，并在 `getAccountsData()` / `getStats()` 返回真实 `cooldown` 状态。
+6. **单元测试**：新增 `tests/unit/doubao-client.test.ts`。

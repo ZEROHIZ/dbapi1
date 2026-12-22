@@ -1,6 +1,6 @@
 /**
  * @file client.ts
- * @description 豆包上游 HTTP 公共客户端，统一管理请求指纹、默认版本常量、Cookie 构造、会话清理及基础校验逻辑。
+ * @description 豆包上游 HTTP 公共客户端，统一管理请求指纹、完整浏览器 Cookie 合并、三档请求模式（protocol / browser / auto）及风控命中自动切换浏览器上下文重试。
  */
 
 import crypto from "crypto";
@@ -12,6 +12,19 @@ import EX from "@/api/consts/exceptions.ts";
 import logger from "@/lib/logger.ts";
 import util from "@/lib/util.ts";
 import { logRequest } from "@/lib/debug-logger.ts";
+import AccountManager, {
+    BrowserCookieSnapshot,
+    BrowserStorageSnapshot,
+} from "@/lib/account-manager.ts";
+import {
+    buildCookieHeader,
+    isDoubaoRiskControlError,
+    normalizeDoubaoRequestMode,
+    peekStreamForRiskControl,
+} from "@/doubao/risk-control.ts";
+import { doubaoBrowserService } from "@/doubao/browser-service.ts";
+
+export { buildCookieHeader };
 
 export const DOUBAO_ASSISTANT_ID = "497858";
 export const DOUBAO_BOT_ID = "7338286299411103781";
@@ -43,22 +56,56 @@ export interface AccountContext {
     deviceId: string;
     webId: string;
     userId: string;
+    accountId?: string;
+    sourceBrowserAccountId?: string;
+    browserCookies?: BrowserCookieSnapshot[];
+    browserStorageState?: BrowserStorageSnapshot;
+    fp?: string;
+    userAgent?: string;
+    browserExecutablePath?: string;
+}
+
+export type DoubaoRequestOptions = AxiosRequestConfig & {
+    skipBrowserMode?: boolean;
+};
+
+function extractFpFromCookies(cookies?: BrowserCookieSnapshot[]): string {
+    if (!Array.isArray(cookies)) return "";
+    const found = cookies.find((c) => String(c?.name || "").toLowerCase() === "s_v_web_id");
+    return found?.value ? String(found.value).trim() : "";
 }
 
 export function normalizeAccount(account: string | any): AccountContext {
+    const resolved = AccountManager.getResolvedBrowserAuth(account);
+    const browserCookies = resolved.browserCookies || [];
+    const fp = extractFpFromCookies(browserCookies);
+    const userAgent = String(resolved.browserFingerprint?.userAgent?.value || "").trim() || undefined;
+
     if (typeof account === "string") {
         return {
             token: account,
-            deviceId: `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
-            webId: `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
+            deviceId: resolved.deviceId || `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
+            webId: resolved.webId || `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
             userId: util.uuid(false),
+            browserCookies,
+            browserStorageState: resolved.browserStorageState,
+            fp: fp || undefined,
+            userAgent,
+            browserExecutablePath: resolved.browserExecutablePath || undefined,
         };
     }
     return {
         token: account.token,
-        deviceId: account.deviceId || `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
-        webId: account.webId || `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
+        deviceId: account.deviceId || resolved.deviceId || `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
+        webId: account.webId || resolved.webId || `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
         userId: account.userId || util.uuid(false),
+        accountId: account.id || undefined,
+        sourceBrowserAccountId: account.sourceBrowserAccountId || undefined,
+        browserCookies,
+        browserStorageState: resolved.browserStorageState,
+        fp: fp || undefined,
+        userAgent,
+        browserExecutablePath: account.browserExecutablePath || resolved.browserExecutablePath || undefined,
     };
 }
 
@@ -80,10 +127,16 @@ export function generateFakeABogus() {
 }
 
 export function generateCookie(refreshToken: string) {
-    return [
-        `sessionid=${refreshToken}`,
-        `sessionid_ss=${refreshToken}`,
-    ].join("; ");
+    return buildCookieHeader(refreshToken);
+}
+
+function buildFullUrl(baseUrl: string, params: Record<string, any>): string {
+    const urlObj = new URL(baseUrl);
+    for (const [k, v] of Object.entries(params || {})) {
+        if (v === undefined || v === null) continue;
+        urlObj.searchParams.set(k, String(v));
+    }
+    return urlObj.toString();
 }
 
 export function checkDoubaoResult(result: AxiosResponse) {
@@ -98,48 +151,56 @@ export async function doubaoRequest(
     method: string,
     uri: string,
     context: AccountContext,
-    options: AxiosRequestConfig = {},
+    options: DoubaoRequestOptions = {},
     logTag: string = "Doubao Request"
 ) {
     const token = await acquireToken(context.token);
+    const baseUrl = `https://www.doubao.com${uri}`;
+    const mergedParams = {
+        aid: DOUBAO_ASSISTANT_ID,
+        device_id: context.deviceId,
+        device_platform: "web",
+        doubao_device_platform: "web",
+        doubao_pc_version: DOUBAO_PC_VERSION,
+        language: "zh",
+        os: "windows",
+        pc_version: DOUBAO_PC_VERSION,
+        pkg_type: "release_version",
+        real_aid: DOUBAO_ASSISTANT_ID,
+        region: "CN",
+        samantha_web: 1,
+        sys_region: "CN",
+        tea_uuid: context.webId,
+        tz_name: "Asia/Shanghai",
+        "use-olympus-account": 1,
+        version_code: DOUBAO_VERSION_CODE,
+        web_id: context.webId,
+        web_platform: "browser",
+        web_tab_id: util.uuid(),
+        ...(options.params || {}),
+    };
+    const mergedHeaders: Record<string, any> = {
+        ...DOUBAO_FAKE_HEADERS,
+        ...(context.userAgent ? { "User-Agent": context.userAgent } : {}),
+        Cookie: buildCookieHeader(token, context.browserCookies),
+        "X-Flow-Trace": `04-${util.uuid()}-${util.uuid().substring(0, 16)}-01`,
+        ...(options.headers || {}),
+    };
+    const { skipBrowserMode, ...axiosOptions } = options;
     const requestConfig: AxiosRequestConfig = {
         method,
-        url: `https://www.doubao.com${uri}`,
-        params: {
-            aid: DOUBAO_ASSISTANT_ID,
-            device_id: context.deviceId,
-            device_platform: "web",
-            doubao_device_platform: "web",
-            doubao_pc_version: DOUBAO_PC_VERSION,
-            language: "zh",
-            os: "windows",
-            pc_version: DOUBAO_PC_VERSION,
-            pkg_type: "release_version",
-            real_aid: DOUBAO_ASSISTANT_ID,
-            region: "CN",
-            samantha_web: 1,
-            sys_region: "CN",
-            tea_uuid: context.webId,
-            tz_name: "Asia/Shanghai",
-            "use-olympus-account": 1,
-            version_code: DOUBAO_VERSION_CODE,
-            web_id: context.webId,
-            web_platform: "browser",
-            web_tab_id: util.uuid(),
-            ...(options.params || {}),
-        },
-        headers: {
-            ...DOUBAO_FAKE_HEADERS,
-            Cookie: generateCookie(token),
-            "X-Flow-Trace": `04-${util.uuid()}-${util.uuid().substring(0, 16)}-01`,
-            ...(options.headers || {}),
-        },
+        url: baseUrl,
+        params: mergedParams,
+        headers: mergedHeaders,
         timeout: 15000,
         validateStatus: () => true,
-        ..._.omit(options, "params", "headers"),
+        ..._.omit(axiosOptions, "params", "headers"),
     };
 
-    logger.info(`[${logTag}] DeviceID: ${context.deviceId} | WebID: ${context.webId}`);
+    const mode = normalizeDoubaoRequestMode(AccountManager.getSettings().doubaoRequestMode);
+    const fullUrl = buildFullUrl(baseUrl, mergedParams);
+
+    logger.info(`[${logTag}] Mode: ${mode}${skipBrowserMode ? " (skipBrowser)" : ""} | DeviceID: ${context.deviceId} | WebID: ${context.webId} | Cookies: ${(context.browserCookies || []).length}`);
     logRequest(
         requestConfig.method || method,
         requestConfig.url || uri,
@@ -148,7 +209,54 @@ export async function doubaoRequest(
         requestConfig.data
     );
 
+    if (!skipBrowserMode && mode === "browser") {
+        const browserRes = await doubaoBrowserService.request(method, fullUrl, context, {
+            headers: mergedHeaders,
+            data: options.data,
+            timeout: options.timeout,
+            responseType: options.responseType,
+        });
+        if (options.responseType === "stream") {
+            return browserRes;
+        }
+        return checkDoubaoResult(browserRes as any);
+    }
+
     const response = await axios.request(requestConfig);
+
+    if (!skipBrowserMode && mode === "auto") {
+        if (options.responseType === "stream") {
+            const peek = await peekStreamForRiskControl(
+                response.data,
+                String(response.headers?.["content-type"] || ""),
+                response.status
+            );
+            if (peek.isRiskControl) {
+                logger.warn(`[${logTag}] 协议层命中风控 (${peek.reason})，自动切换浏览器上下文重试 ${uri}`);
+                return await doubaoBrowserService.request(method, fullUrl, context, {
+                    headers: mergedHeaders,
+                    data: options.data,
+                    timeout: options.timeout,
+                    responseType: options.responseType,
+                });
+            }
+            return {
+                ...response,
+                data: peek.replayStream,
+            };
+        }
+        if (isDoubaoRiskControlError(response.data, response.status)) {
+            logger.warn(`[${logTag}] 协议层命中风控，自动切换浏览器上下文重试 ${uri}`);
+            const browserRes = await doubaoBrowserService.request(method, fullUrl, context, {
+                headers: mergedHeaders,
+                data: options.data,
+                timeout: options.timeout,
+                responseType: options.responseType,
+            });
+            return checkDoubaoResult(browserRes as any);
+        }
+    }
+
     if (options.responseType === "stream") {
         return response;
     }
@@ -178,6 +286,7 @@ export async function removeConversation(convId: string, context: AccountContext
                     "Agw-js-conv": "str",
                     "Sec-Ch-Ua": '"Not;A=Brand";v="99", "Google Chrome";v="139", "Chromium";v="139"',
                 },
+                skipBrowserMode: true,
             },
             logTag
         );
@@ -201,6 +310,7 @@ export async function getTokenLiveStatus(refreshToken: string) {
             params: {
                 account_sdk_source: "web",
             },
+            skipBrowserMode: true,
         },
         "Doubao AuthCheck"
     );

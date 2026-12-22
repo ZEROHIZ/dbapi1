@@ -267,7 +267,7 @@ async function createCompletion(
                 },
                 ext: {
                     use_deep_think: "3",
-                    fp: DOUBAO_DEFAULT_FP,
+                    fp: context.fp || DOUBAO_DEFAULT_FP,
                     collection_id: "",
                     conversation_init_option: "{\"need_ack_conversation\":true}",
                     commerce_credit_config_enable: "0",
@@ -544,7 +544,7 @@ async function createCompletionStream(
                 },
                 ext: {
                     use_deep_think: "3",
-                    fp: DOUBAO_DEFAULT_FP,
+                    fp: context.fp || DOUBAO_DEFAULT_FP,
                     collection_id: "",
                     conversation_init_option: "{\"need_ack_conversation\":true}",
                     commerce_credit_config_enable: "0",

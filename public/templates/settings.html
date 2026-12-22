@@ -76,6 +76,23 @@
                     placeholder="C:\\path\\to\\fingerprint-chromium.exe" class="input-field">
                 <p class="text-[10px] text-slate-500">未给浏览器账号单独配置时，优先使用这里的 fingerprint-chromium 路径。</p>
             </div>
+            <div class="space-y-1.5">
+                <label class="text-xs font-bold text-slate-400 uppercase tracking-wider">豆包请求模式</label>
+                <select v-model="settings.doubaoRequestMode" class="input-field">
+                    <option value="auto">自动切换（默认协议，风控自动切浏览器）</option>
+                    <option value="protocol">仅协议模式（增强 Cookie/指纹，不启动浏览器）</option>
+                    <option value="browser">仅浏览器模式（全部走浏览器上下文签名）</option>
+                </select>
+                <p class="text-[10px] text-slate-500">统一作用于豆包生图、对话、视频与豆包音乐；命中 <code class="text-primary font-mono">710022004 / verify</code> 风控时在自动模式下会切换浏览器上下文重试。</p>
+            </div>
+            <div class="space-y-1.5">
+                <label class="text-xs font-bold text-slate-400 uppercase tracking-wider">浏览器空闲自动关闭 (秒)</label>
+                <div class="relative">
+                    <input v-model.number="settings.doubaoBrowserIdleCloseSeconds" type="number" min="0" class="input-field" placeholder="60">
+                    <span class="absolute right-4 top-1/2 -translate-y-1/2 text-[10px] font-bold text-slate-400 uppercase">秒</span>
+                </div>
+                <p class="text-[10px] text-slate-500">仅在触发浏览器请求时按需启动 Chromium，空闲超过此秒数自动关闭进程释放内存（填 0 表示用完即关，默认 60 秒，不会常驻）。</p>
+            </div>
             <div class="col-span-full">
                 <div class="flex items-center justify-between p-4 bg-slate-50 dark:bg-slate-800/30 rounded-2xl">
                     <div>
