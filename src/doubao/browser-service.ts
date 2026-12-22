@@ -1,6 +1,6 @@
 /**
  * @file browser-service.ts
- * @description 豆包按需非驻留浏览器请求服务，支持三档窗口模式（offscreen 屏幕外有头 / visible 可见窗口 / headless 纯无头），完整加载页面以采集 mssdk 签发的 msToken 并由 bdms SDK 自动签名 a_bogus，使用基于 Symbol 的拉取式缓冲桥回传 SSE 分片并输出结构化风控诊断日志，空闲超时后自动关闭进程释放内存。
+ * @description 豆包按需非驻留浏览器请求服务，支持三档窗口模式（offscreen 屏幕外有头 / visible 可见窗口 / headless 纯无头），保持 fingerprint-chromium 原生指纹与 UA 一致（不覆写 webdriver/UA、白名单透传安全请求头并对齐页面 s_v_web_id/web_id），采集 mssdk 签发的 msToken 并由 bdms SDK 自动签名 a_bogus，使用基于 Symbol 的拉取式缓冲桥回传 SSE 分片并输出结构化风控诊断日志，空闲超时后自动关闭进程释放内存。
  */
 
 import crypto from "crypto";
@@ -17,18 +17,12 @@ import {
 } from "@/doubao/risk-control.ts";
 
 const DEFAULT_DOUBAO_CHAT_URL = "https://www.doubao.com/chat/";
-const DEFAULT_USER_AGENT =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
 
-const FORBIDDEN_BROWSER_HEADERS = new Set([
-    "cookie",
-    "origin",
-    "referer",
-    "user-agent",
-    "accept-encoding",
-    "host",
-    "content-length",
-    "priority",
+const ALLOWED_BROWSER_HEADERS = new Set([
+    "content-type",
+    "accept",
+    "agw-js-conv",
+    "x-flow-trace",
 ]);
 
 interface ActiveStreamHandle {
@@ -44,6 +38,8 @@ interface BrowserSession {
     activeRequests: number;
     cookieSignature: string;
     msToken: string;
+    pageFp: string;
+    pageWebId: string;
     streams: Map<string, ActiveStreamHandle>;
 }
 
@@ -80,19 +76,48 @@ function buildCookieSignature(context: AccountContext): string {
 
 function sanitizeBrowserHeaders(headers?: Record<string, any>): Record<string, string> {
     const result: Record<string, string> = {};
-    if (!headers || typeof headers !== "object") return result;
-    for (const [k, v] of Object.entries(headers)) {
-        if (v === undefined || v === null) continue;
-        const lower = k.toLowerCase();
-        if (FORBIDDEN_BROWSER_HEADERS.has(lower) || lower.startsWith("sec-")) {
-            continue;
+    if (headers && typeof headers === "object") {
+        for (const [k, v] of Object.entries(headers)) {
+            if (v === undefined || v === null) continue;
+            const lower = k.toLowerCase();
+            if (!ALLOWED_BROWSER_HEADERS.has(lower)) {
+                continue;
+            }
+            result[k] = String(v);
         }
-        result[k] = String(v);
     }
     if (!Object.keys(result).some((k) => k.toLowerCase() === "content-type")) {
         result["Content-Type"] = "application/json";
     }
     return result;
+}
+
+function alignBodyFp(data: any, fp: string): any {
+    if (!fp || data === undefined || data === null || Buffer.isBuffer(data)) {
+        return data;
+    }
+    if (typeof data === "string") {
+        try {
+            const parsed = JSON.parse(data);
+            if (parsed && typeof parsed === "object" && parsed.ext && typeof parsed.ext === "object" && "fp" in parsed.ext) {
+                parsed.ext.fp = fp;
+                return JSON.stringify(parsed);
+            }
+        } catch {
+            // keep original string
+        }
+        return data;
+    }
+    if (typeof data === "object" && data.ext && typeof data.ext === "object" && "fp" in data.ext) {
+        return {
+            ...data,
+            ext: {
+                ...data.ext,
+                fp,
+            },
+        };
+    }
+    return data;
 }
 
 function buildCookiesForDoubao(context: AccountContext) {
@@ -317,33 +342,27 @@ class DoubaoBrowserService {
             const seed = deriveFingerprintSeed(key, context.browserFingerprintSeed);
             const browser = await this.getBrowser(context.browserExecutablePath, seed);
             const browserContext = await browser.newContext({
-                userAgent: context.userAgent || DEFAULT_USER_AGENT,
                 viewport: { width: 1280, height: 720 },
                 locale: "zh-CN",
                 timezoneId: "Asia/Shanghai",
             });
 
             const localStorageSeed = context.browserStorageState?.localStorage || {};
-            await browserContext.addInitScript((lsSeed: Record<string, string>) => {
-                try {
-                    Object.defineProperty(navigator, "webdriver", {
-                        get: () => undefined,
-                    });
-                } catch {
-                    // ignore
-                }
-                try {
-                    if (location.hostname.endsWith("doubao.com")) {
-                        for (const [k, v] of Object.entries(lsSeed || {})) {
-                            if (v !== undefined && v !== null) {
-                                localStorage.setItem(k, String(v));
+            if (Object.keys(localStorageSeed).length > 0) {
+                await browserContext.addInitScript((lsSeed: Record<string, string>) => {
+                    try {
+                        if (location.hostname.endsWith("doubao.com")) {
+                            for (const [k, v] of Object.entries(lsSeed || {})) {
+                                if (v !== undefined && v !== null) {
+                                    localStorage.setItem(k, String(v));
+                                }
                             }
                         }
+                    } catch {
+                        // ignore
                     }
-                } catch {
-                    // ignore
-                }
-            }, localStorageSeed);
+                }, localStorageSeed);
+            }
 
             const cookiesToAdd = buildCookiesForDoubao(context);
             if (cookiesToAdd.length > 0) {
@@ -359,6 +378,8 @@ class DoubaoBrowserService {
                 activeRequests: 0,
                 cookieSignature,
                 msToken: context.msToken || "",
+                pageFp: "",
+                pageWebId: "",
                 streams: new Map<string, ActiveStreamHandle>(),
             };
 
@@ -397,7 +418,7 @@ class DoubaoBrowserService {
                     timeout: 30_000,
                 });
                 const startWait = Date.now();
-                while (Date.now() - startWait < 15_000) {
+                while (Date.now() - startWait < 18_000) {
                     const hasBdms = await page
                         .evaluate(() => typeof (window as any).bdms !== "undefined")
                         .catch(() => false);
@@ -406,6 +427,23 @@ class DoubaoBrowserService {
                     }
                     await page.waitForTimeout(250);
                 }
+                const pageIds = await page
+                    .evaluate(() => {
+                        let webId = "";
+                        try {
+                            webId = String(JSON.parse(localStorage.getItem("samantha_web_web_id") || "{}").web_id || "");
+                        } catch {
+                            // ignore
+                        }
+                        const fpMatch = document.cookie.match(/(?:^|;\s*)s_v_web_id=([^;]+)/);
+                        return {
+                            webId,
+                            fp: fpMatch ? decodeURIComponent(fpMatch[1]) : "",
+                        };
+                    })
+                    .catch(() => ({ webId: "", fp: "" }));
+                session.pageFp = pageIds.fp || "";
+                session.pageWebId = pageIds.webId || "";
                 try {
                     await page.mouse.move(400, 400);
                     await page.mouse.move(620, 480, { steps: 5 });
@@ -415,6 +453,8 @@ class DoubaoBrowserService {
                 logger.info(
                     `[DoubaoBrowserService] 账号 [${key}] 页面环境已就绪 (mode=${modeLabel}, msToken=${
                         session.msToken ? `len(${session.msToken.length})` : "none"
+                    }, pageFp=${session.pageFp ? `${session.pageFp.slice(0, 18)}...` : "none"}, pageWebId=${
+                        session.pageWebId || "none"
                     })`
                 );
             } catch (err: any) {
@@ -442,27 +482,37 @@ class DoubaoBrowserService {
         const session = await this.getOrCreateSession(context);
         let finalUrl = url;
         let msTokenLen = 0;
+        const hasStoredCookies = (context.browserCookies || []).length > 0;
         try {
             const urlObj = new URL(url);
             const existingMs = urlObj.searchParams.get("msToken");
             if (!existingMs && session.msToken) {
                 urlObj.searchParams.set("msToken", session.msToken);
-                finalUrl = urlObj.toString();
                 msTokenLen = session.msToken.length;
             } else if (existingMs) {
                 msTokenLen = existingMs.length;
             }
+            if (session.pageFp) {
+                urlObj.searchParams.set("fp", session.pageFp);
+            }
+            if (session.pageWebId && !hasStoredCookies) {
+                urlObj.searchParams.set("web_id", session.pageWebId);
+                urlObj.searchParams.set("tea_uuid", session.pageWebId);
+                urlObj.searchParams.set("device_id", session.pageWebId);
+            }
+            finalUrl = urlObj.toString();
         } catch {
             // keep original url
         }
 
         const safeHeaders = sanitizeBrowserHeaders(options.headers);
+        const alignedData = alignBodyFp(options.data, session.pageFp);
         const bodyStr =
-            options.data === undefined || options.data === null
+            alignedData === undefined || alignedData === null
                 ? undefined
-                : typeof options.data === "string"
-                ? options.data
-                : JSON.stringify(options.data);
+                : typeof alignedData === "string"
+                ? alignedData
+                : JSON.stringify(alignedData);
         const upperMethod = (method || "GET").toUpperCase();
         const timeoutMs = Math.max(5000, Number(options.timeout || 60_000));
         const modeLabel = this.currentWindowMode || "offscreen";
@@ -572,8 +622,9 @@ class DoubaoBrowserService {
                     const store = (globalThis as any)[sym];
                     const state = store?.[id];
                     if (state) {
+                        state.cancelled = true;
                         try {
-                            state.controller?.abort();
+                            state.reader?.cancel?.().catch(() => {});
                         } catch {
                             // ignore
                         }
@@ -606,13 +657,13 @@ class DoubaoBrowserService {
                 async ({ id, reqUrl, reqMethod, reqHeaders, reqBody, reqTimeoutMs }) => {
                     const sym = Symbol.for("doubao.fetch.streams");
                     const store = ((globalThis as any)[sym] = (globalThis as any)[sym] || {});
-                    const controller = new AbortController();
                     const state: any = {
                         chunks: [] as string[],
                         done: false,
+                        cancelled: false,
                         error: null as string | null,
                         waiter: null as (() => void) | null,
-                        controller,
+                        reader: null as ReadableStreamDefaultReader<Uint8Array> | null,
                     };
                     store[id] = state;
 
@@ -625,7 +676,15 @@ class DoubaoBrowserService {
                     };
 
                     const abortTimer = setTimeout(() => {
-                        controller.abort();
+                        state.cancelled = true;
+                        try {
+                            state.reader?.cancel?.().catch(() => {});
+                        } catch {
+                            // ignore
+                        }
+                        state.error = "Browser stream timeout";
+                        state.done = true;
+                        wake();
                     }, reqTimeoutMs);
 
                     try {
@@ -634,7 +693,6 @@ class DoubaoBrowserService {
                             headers: reqHeaders,
                             body: reqMethod === "GET" || reqMethod === "HEAD" ? undefined : reqBody,
                             credentials: "include",
-                            signal: controller.signal,
                         });
 
                         const metaHeaders = Object.fromEntries(res.headers.entries());
@@ -653,10 +711,11 @@ class DoubaoBrowserService {
                                     return;
                                 }
                                 const reader = res.body.getReader();
+                                state.reader = reader;
                                 const decoder = new TextDecoder("utf-8");
-                                while (true) {
+                                while (!state.cancelled) {
                                     const { done, value } = await reader.read();
-                                    if (done) break;
+                                    if (done || state.cancelled) break;
                                     if (value && value.byteLength > 0) {
                                         const text = decoder.decode(value, { stream: true });
                                         if (text) {
@@ -665,15 +724,19 @@ class DoubaoBrowserService {
                                         }
                                     }
                                 }
-                                const tail = decoder.decode();
-                                if (tail) {
-                                    state.chunks.push(tail);
-                                    wake();
+                                if (!state.cancelled) {
+                                    const tail = decoder.decode();
+                                    if (tail) {
+                                        state.chunks.push(tail);
+                                        wake();
+                                    }
                                 }
                                 state.done = true;
                                 wake();
                             } catch (err: any) {
-                                state.error = err?.message || String(err);
+                                if (!state.cancelled) {
+                                    state.error = err?.message || String(err);
+                                }
                                 state.done = true;
                                 wake();
                             } finally {

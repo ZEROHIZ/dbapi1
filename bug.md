@@ -2011,3 +2011,26 @@ if errorlevel 1 goto :fail
 - 在 [src/doubao/client.ts](file:///d:/daima/doubao-free-api-master/src/doubao/client.ts) 新增 `prepareBrowserRetryRequest()`，在流式与非流式 `auto` 回退分支中刷新载荷幂等字段、`web_tab_id`、`X-Flow-Trace` 及 `Referer`。
 - 在 [src/doubao/browser-service.ts](file:///d:/daima/doubao-free-api-master/src/doubao/browser-service.ts)、[src/lib/account-manager.ts](file:///d:/daima/doubao-free-api-master/src/lib/account-manager.ts)、[public/templates/settings.html](file:///d:/daima/doubao-free-api-master/public/templates/settings.html) 和 [public/js/admin.js](file:///d:/daima/doubao-free-api-master/public/js/admin.js) 将原无头开关升级为三档窗口模式 `doubaoBrowserWindowMode`（`offscreen` / `visible` / `headless`），兼容旧版 `doubaoBrowserHeadless` 布尔字段。
 - 在 [tests/unit/doubao-client.test.ts](file:///d:/daima/doubao-free-api-master/tests/unit/doubao-client.test.ts) 补充 `refreshDoubaoReplayFields` 与 `normalizeDoubaoBrowserWindowMode` 单元测试。
+
+---
+
+## Bug #68: `DoubaoBrowserService` 自身注入特征导致 `fingerprint-chromium 144` 仍触发 `710022004` 风控
+
+**日期**：2026-12-23
+
+### 问题描述
+修复 Bug #67 的 `710020702 is_replay` 后，`auto` 模式切入 `visible` 有头浏览器仍会在 `+213ms` 触发 `710022004 / shark_admin / verify`。
+
+### 根本原因
+排查确认 `src/doubao/browser-service.ts` 存在 4 处自伤式自动化特征暴露：
+1. `addInitScript` 强行执行 `Object.defineProperty(navigator, "webdriver", ...)`，在 `navigator` 自身挂上了可检测的自有属性（而 `fingerprint-chromium` 原生已保持 `hasOwnProperty(navigator, "webdriver") === false` 且 `navigator.webdriver === false`）。
+2. `browser.newContext({ userAgent })` 强行覆写 UA，破坏了 `--fingerprint-brand=Chrome` 的原生 UA 与 `sec-ch-ua` Client Hints 一致性。
+3. `sanitizeBrowserHeaders` 黑名单漏放了 `axios` 模拟头（`Last-event-id`、`Cache-control`、`Pragma`、`Accept-language` 等）。
+4. 未将浏览器页面实际生成的 `s_v_web_id` (`fp`) 与 `samantha_web_web_id` (`web_id`) 对齐到出站请求（且 `msToken` 等待上限 15s 偏紧）。
+
+### 修复方案
+- 在 [src/doubao/browser-service.ts](file:///d:/daima/doubao-free-api-master/src/doubao/browser-service.ts) 中：
+  - 移除 `navigator.webdriver` 覆写，仅在存在 `localStorageSeed` 时注入 `addInitScript`。
+  - 移除 `newContext` 中的 `userAgent` 覆写，保留 `fingerprint-chromium` 原生 UA/CH。
+  - 将 `sanitizeBrowserHeaders` 改为白名单（仅保留 `content-type`、`accept`、`agw-js-conv`、`x-flow-trace`）。
+  - 页面就绪后读取并缓存真实 `pageFp` / `pageWebId`，出站请求对齐 URL `fp` 与 `ext.fp`（无已保存 Cookie 时同步对齐 `web_id` / `tea_uuid` / `device_id`），并将 `msToken` + `bdms` 等待上限放宽至 18s，移除 `fetch` 中的 `signal` 参数改用 `reader.cancel()` 管理超时与取消。
