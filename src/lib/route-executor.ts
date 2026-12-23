@@ -180,6 +180,7 @@ export async function executeWithAccountRetry(opts: ExecuteWithRetryOptions): Pr
 
     while (attempt < maxRetries) {
         attempt++;
+        const attemptStartTime = Date.now();
         let currentAccount = opts.initialAccount;
         let releasedThisAttempt = false;
 
@@ -262,6 +263,45 @@ export async function executeWithAccountRetry(opts: ExecuteWithRetryOptions): Pr
             }
 
             if (policyAction === "retry" && attempt < maxRetries) {
+                const attemptDuration = Number(((Date.now() - attemptStartTime) / 1000).toFixed(2));
+                const attemptStatusCode = rateLimited
+                    ? 429
+                    : typeof statusCode === "number" && statusCode >= 100 && statusCode < 600
+                    ? statusCode
+                    : 500;
+                const attemptErrorMsg = err?.message || opts.defaultErrorMessage;
+                const attemptTokenSummary = currentAccount
+                    ? AccountManager.getAccountDisplayName(currentAccount.id)
+                    : opts.isPooled
+                    ? "账号池"
+                    : "匿名 Token";
+                const retryTag = rateLimited ? `[重试 ${attempt}/${maxRetries}] [风控/限流] ` : `[重试 ${attempt}/${maxRetries}] `;
+
+                requestLogger
+                    .addLog({
+                        action: opts.action,
+                        model: opts.logModel,
+                        tokenSummary: attemptTokenSummary,
+                        accountId: currentAccount?.id,
+                        status: "failed",
+                        progress: "100%",
+                        statusCode: attemptStatusCode,
+                        summary: `${retryTag}${attemptErrorMsg}`,
+                        duration: attemptDuration,
+                        requestData: opts.requestData,
+                        responseData: {
+                            error: attemptErrorMsg,
+                            retried: true,
+                            attempt,
+                            maxRetries,
+                            rateLimited,
+                            policyAction,
+                            rawStatusCode: statusCode,
+                            stack: err?.stack,
+                        },
+                    })
+                    .catch(() => {});
+
                 if (rateLimited) {
                     const backoffMs = computeRateLimitBackoffMs(attempt);
                     logger.warn(`[API] 触发限流/风控重试 (第 ${attempt}/${maxRetries} 次)，退避 ${backoffMs}ms 后换号: ${err?.message}`);
