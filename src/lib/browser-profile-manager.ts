@@ -99,6 +99,7 @@ class BrowserProfileManager {
     const targetUrl = (account.targetUrl || "").trim() || DEFAULT_TARGET_URL;
     const args = [
       ...this.buildBrowserArgs(account, userDataDir),
+      "--remote-debugging-port=0",
       "--new-window",
       targetUrl,
     ];
@@ -200,65 +201,65 @@ class BrowserProfileManager {
           };
 
           return {
-        localStorage: pickStorage(localStorage, storageKeys.local),
-        sessionStorage: pickStorage(sessionStorage, storageKeys.session),
-        userAgent: navigator.userAgent,
-        platform: navigator.platform,
-        userAgentData: (navigator as any).userAgentData
-          ? {
-              brands: (navigator as any).userAgentData.brands,
-              mobile: (navigator as any).userAgentData.mobile,
-              platform: (navigator as any).userAgentData.platform,
-            }
-          : null,
-        webdriver: navigator.webdriver,
-        language: navigator.language,
-        languages: navigator.languages,
-        hardwareConcurrency: navigator.hardwareConcurrency,
-        deviceMemory: (navigator as any).deviceMemory ?? null,
-        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-        plugins: Array.from(navigator.plugins || []).map((plugin) => plugin.name),
-        outerWidth: window.outerWidth,
-        outerHeight: window.outerHeight,
-        screenWidth: window.screen.width,
-        screenHeight: window.screen.height,
-        webRtcSupported: typeof (window as any).RTCPeerConnection !== "undefined",
-        audioSupported:
-          typeof (window as any).AudioContext !== "undefined" ||
-          typeof (window as any).webkitAudioContext !== "undefined",
-        fontsSupported: Boolean((document as any).fonts),
-        clientRectsSupported:
-          typeof document.createRange().getBoundingClientRect === "function",
-        canvas2dSupported: (() => {
-          const canvas = document.createElement("canvas");
-          return Boolean(canvas.getContext("2d"));
-        })(),
-        webglInfo: (() => {
-          const canvas = document.createElement("canvas");
-          const gl = (canvas.getContext("webgl") ||
-            canvas.getContext(
-              "experimental-webgl"
-            )) as WebGLRenderingContext | null;
-          if (!gl) {
-            return {
-              supported: false,
-              vendor: "",
-              renderer: "",
-            };
-          }
-          const extension = gl.getExtension("WEBGL_debug_renderer_info");
-          const vendor = extension
-            ? gl.getParameter(extension.UNMASKED_VENDOR_WEBGL)
-            : "";
-          const renderer = extension
-            ? gl.getParameter(extension.UNMASKED_RENDERER_WEBGL)
-            : "";
-          return {
-            supported: true,
-            vendor,
-            renderer,
-          };
-        })(),
+            localStorage: pickStorage(localStorage, storageKeys.local),
+            sessionStorage: pickStorage(sessionStorage, storageKeys.session),
+            userAgent: navigator.userAgent,
+            platform: navigator.platform,
+            userAgentData: (navigator as any).userAgentData
+              ? {
+                brands: (navigator as any).userAgentData.brands,
+                mobile: (navigator as any).userAgentData.mobile,
+                platform: (navigator as any).userAgentData.platform,
+              }
+              : null,
+            webdriver: navigator.webdriver,
+            language: navigator.language,
+            languages: navigator.languages,
+            hardwareConcurrency: navigator.hardwareConcurrency,
+            deviceMemory: (navigator as any).deviceMemory ?? null,
+            timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            plugins: Array.from(navigator.plugins || []).map((plugin) => plugin.name),
+            outerWidth: window.outerWidth,
+            outerHeight: window.outerHeight,
+            screenWidth: window.screen.width,
+            screenHeight: window.screen.height,
+            webRtcSupported: typeof (window as any).RTCPeerConnection !== "undefined",
+            audioSupported:
+              typeof (window as any).AudioContext !== "undefined" ||
+              typeof (window as any).webkitAudioContext !== "undefined",
+            fontsSupported: Boolean((document as any).fonts),
+            clientRectsSupported:
+              typeof document.createRange().getBoundingClientRect === "function",
+            canvas2dSupported: (() => {
+              const canvas = document.createElement("canvas");
+              return Boolean(canvas.getContext("2d"));
+            })(),
+            webglInfo: (() => {
+              const canvas = document.createElement("canvas");
+              const gl = (canvas.getContext("webgl") ||
+                canvas.getContext(
+                  "experimental-webgl"
+                )) as WebGLRenderingContext | null;
+              if (!gl) {
+                return {
+                  supported: false,
+                  vendor: "",
+                  renderer: "",
+                };
+              }
+              const extension = gl.getExtension("WEBGL_debug_renderer_info");
+              const vendor = extension
+                ? gl.getParameter(extension.UNMASKED_VENDOR_WEBGL)
+                : "";
+              const renderer = extension
+                ? gl.getParameter(extension.UNMASKED_RENDERER_WEBGL)
+                : "";
+              return {
+                supported: true,
+                vendor,
+                renderer,
+              };
+            })(),
           };
         },
         {
@@ -366,10 +367,10 @@ class BrowserProfileManager {
         },
         navigation: response
           ? {
-              ok: response.ok(),
-              status: response.status(),
-              url: response.url(),
-            }
+            ok: response.ok(),
+            status: response.status(),
+            url: response.url(),
+          }
           : null,
       };
 
@@ -972,12 +973,12 @@ class BrowserProfileManager {
       if (page && !page.isClosed()) {
         await page.close();
       }
-    } catch {}
+    } catch { }
     try {
       if (browser.connected) {
         await browser.close();
       }
-    } catch {}
+    } catch { }
 
     if (!browserProcess) return;
     await this.waitForProcessExit(browserProcess, 2000);
@@ -1006,7 +1007,7 @@ class BrowserProfileManager {
     if (process.platform !== "win32") {
       try {
         processRef.kill("SIGKILL");
-      } catch {}
+      } catch { }
       return;
     }
 
@@ -1019,7 +1020,7 @@ class BrowserProfileManager {
       killer.once("error", () => {
         try {
           processRef.kill("SIGKILL");
-        } catch {}
+        } catch { }
         resolve();
       });
     });
@@ -1075,7 +1076,7 @@ class BrowserProfileManager {
         if (stream && typeof stream.destroy === "function") {
           stream.destroy();
         }
-      } catch {}
+      } catch { }
       return result;
     };
 

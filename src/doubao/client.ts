@@ -65,6 +65,8 @@ export interface AccountContext {
     browserCookies?: BrowserCookieSnapshot[];
     browserStorageState?: BrowserStorageSnapshot;
     browserFingerprintSeed?: string;
+    browserProfileId?: string;
+    browserUserDataDir?: string;
     msToken?: string;
     fp?: string;
     userAgent?: string;
@@ -99,6 +101,8 @@ export function normalizeAccount(account: string | any): AccountContext {
             browserCookies,
             browserStorageState: resolved.browserStorageState,
             browserFingerprintSeed: resolved.browserFingerprintSeed || undefined,
+            browserProfileId: resolved.browserProfileId || undefined,
+            browserUserDataDir: resolved.browserUserDataDir || undefined,
             msToken: msToken || undefined,
             fp: fp || undefined,
             userAgent,
@@ -115,6 +119,8 @@ export function normalizeAccount(account: string | any): AccountContext {
         browserCookies,
         browserStorageState: resolved.browserStorageState,
         browserFingerprintSeed: account.browserFingerprintSeed || resolved.browserFingerprintSeed || undefined,
+        browserProfileId: account.browserProfileId || resolved.browserProfileId || undefined,
+        browserUserDataDir: account.browserUserDataDir || resolved.browserUserDataDir || undefined,
         msToken: msToken || undefined,
         fp: fp || undefined,
         userAgent,

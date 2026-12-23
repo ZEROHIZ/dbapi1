@@ -2034,3 +2034,28 @@ if errorlevel 1 goto :fail
   - 移除 `newContext` 中的 `userAgent` 覆写，保留 `fingerprint-chromium` 原生 UA/CH。
   - 将 `sanitizeBrowserHeaders` 改为白名单（仅保留 `content-type`、`accept`、`agw-js-conv`、`x-flow-trace`）。
   - 页面就绪后读取并缓存真实 `pageFp` / `pageWebId`，出站请求对齐 URL `fp` 与 `ext.fp`（无已保存 Cookie 时同步对齐 `web_id` / `tea_uuid` / `device_id`），并将 `msToken` + `bdms` 等待上限放宽至 18s，移除 `fetch` 中的 `signal` 参数改用 `reader.cancel()` 管理超时与取消。
+
+---
+
+## Bug #69: `DoubaoBrowserService` 每次拉起空白临时上下文未复用账号绑定的持久化浏览器档案（且与已打开窗口抢锁）
+
+**日期**：2026-12-24
+
+### 问题描述
+1. 即使在 `visible` 有头模式下（甚至实测真实 DOM 输入点击发送），临时新建的 Playwright 上下文仍会在豆包生图接口触发 `710022004 / shark_admin / verify (semantic_reasoning)`；而用户手动打开的已绑定浏览器档案（如 `data\browser-profiles\profile-dbbu38vm5w`）从不触发验证。
+2. `DoubaoBrowserService` 未复用账号已绑定的 `browserUserDataDir`，且手动打开浏览器时未开启远程调试端口，并发访问同一档案时会触发 `The browser is already running for ... Use a different 'userDataDir' or stop the running browser first.` 锁冲突。
+
+### 根本原因
+1. `AccountManager.getResolvedBrowserAuth()` / `syncBrowserAccountToLinkedChannels()` 未向 `AccountContext` 透传 `browserUserDataDir` 与 `browserProfileId`。
+2. `BrowserProfileManager.openProfile()` 启动手动浏览器时未携带 `--remote-debugging-port=0`，导致运行中的浏览器不会写出 `<userDataDir>/DevToolsActivePort` 供 CDP 附加。
+3. `DoubaoBrowserService.getOrCreateSession()` 固定调用 `browser.newContext()` 创建空白临时上下文，丢失了持久化档案里的 IndexedDB、Cache、Service Worker、`LARK_SUITE_ACCESS_TOKEN`、`feishu_dpop_keypair` 与真实登录历史。
+
+### 修复方案
+- 在 [src/lib/account-manager.ts](file:///d:/daima/doubao-free-api-master/src/lib/account-manager.ts) 中扩展 `syncBrowserAccountToLinkedChannels()` 与 `getResolvedBrowserAuth()`，同步并解析 `browserProfileId`、`browserUserDataDir` 与 `browserFingerprintSeed`。
+- 在 [src/doubao/client.ts](file:///d:/daima/doubao-free-api-master/src/doubao/client.ts) 的 `AccountContext` 和 `normalizeAccount()` 中透传 `browserProfileId` 与 `browserUserDataDir`。
+- 在 [src/lib/browser-profile-manager.ts](file:///d:/daima/doubao-free-api-master/src/lib/browser-profile-manager.ts) 的 `openProfile()` 中增加 `--remote-debugging-port=0`。
+- 在 [src/doubao/browser-service.ts](file:///d:/daima/doubao-free-api-master/src/doubao/browser-service.ts) 实现三级档案复用：
+  1. 绑定档案正在运行（`<userDataDir>/DevToolsActivePort` 且 `/json/version` 可达）→ `chromium.connectOverCDP()` 附加并复用已有 `doubao.com` 标签页，空闲清理仅断开 CDP 不关窗；
+  2. 绑定档案未运行 → `chromium.launchPersistentContext(userDataDir, ...)` 使用该档案原指纹种子与 `--remote-debugging-port=0` 启动，空闲清理关闭上下文释放锁；
+  3. 无绑定档案的纯 `sessionid` 账号 → 保留原有 `browser.newContext()` 临时上下文回退。
+  同时在 `cdp` / `persistent` 模式下始终将出站请求 `web_id` / `tea_uuid` / `device_id` 对齐至页面真实的 `samantha_web_web_id`。

@@ -1,10 +1,12 @@
 /**
  * @file browser-service.ts
- * @description 豆包按需非驻留浏览器请求服务，支持三档窗口模式（offscreen 屏幕外有头 / visible 可见窗口 / headless 纯无头），保持 fingerprint-chromium 原生指纹与 UA 一致（不覆写 webdriver/UA、白名单透传安全请求头并对齐页面 s_v_web_id/web_id），采集 mssdk 签发的 msToken 并由 bdms SDK 自动签名 a_bogus，使用基于 Symbol 的拉取式缓冲桥回传 SSE 分片并输出结构化风控诊断日志，空闲超时后自动关闭进程释放内存。
+ * @description 豆包按需非驻留浏览器请求服务，优先复用账号绑定的持久化浏览器档案（运行中走 connectOverCDP 附加且空闲不关窗，未运行走 launchPersistentContext 启动且空闲自动退出释放锁，无绑定档案时回退临时上下文）。支持三档窗口模式（offscreen 屏幕外有头 / visible 可见窗口 / headless 纯无头），保持 fingerprint-chromium 原生指纹与 UA 一致，采集 mssdk 签发的 msToken 并由 bdms SDK 自动签名 a_bogus，使用基于 Symbol 的拉取式缓冲桥回传 SSE 分片并输出结构化风控诊断日志。
  */
 
 import crypto from "crypto";
+import path from "path";
 import { PassThrough } from "stream";
+import fs from "fs-extra";
 import { chromium, Browser, BrowserContext, Page } from "playwright-core";
 import logger from "@/lib/logger.ts";
 import type { AccountContext } from "@/doubao/client.ts";
@@ -30,10 +32,15 @@ interface ActiveStreamHandle {
     cancel: () => void;
 }
 
+type BrowserSessionMode = "cdp" | "persistent" | "ephemeral";
+
 interface BrowserSession {
     key: string;
+    mode: BrowserSessionMode;
     context: BrowserContext;
+    cdpBrowser?: Browser;
     page: Page;
+    windowMode: DoubaoBrowserWindowMode;
     lastUsed: number;
     activeRequests: number;
     cookieSignature: string;
@@ -120,6 +127,49 @@ function alignBodyFp(data: any, fp: string): any {
     return data;
 }
 
+function resolveWindowArgs(wantMode: DoubaoBrowserWindowMode): string[] {
+    if (wantMode === "headless") {
+        return [
+            "--headless=new",
+            "--disable-dev-shm-usage",
+            ...(process.platform !== "win32" ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
+        ];
+    }
+    if (wantMode === "visible") {
+        return ["--window-size=1280,800"];
+    }
+    return ["--window-position=-2400,-2400", "--window-size=1280,720"];
+}
+
+async function readDevToolsWsEndpoint(userDataDir: string): Promise<string | null> {
+    const portFile = path.join(userDataDir, "DevToolsActivePort");
+    try {
+        if (!(await fs.pathExists(portFile))) {
+            return null;
+        }
+        const content = await fs.readFile(portFile, "utf-8");
+        const port = content.split(/\r?\n/)[0]?.trim() || "";
+        if (!/^\d+$/.test(port)) {
+            return null;
+        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 1000);
+        try {
+            const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
+                signal: controller.signal,
+            });
+            if (!res.ok) return null;
+            const info: any = await res.json();
+            const wsUrl = String(info?.webSocketDebuggerUrl || "").trim();
+            return wsUrl || null;
+        } finally {
+            clearTimeout(timer);
+        }
+    } catch {
+        return null;
+    }
+}
+
 function buildCookiesForDoubao(context: AccountContext) {
     const map = new Map<string, { name: string; value: string; domain: string; path: string }>();
     for (const cookie of context.browserCookies || []) {
@@ -160,7 +210,7 @@ class DoubaoBrowserService {
 
     constructor() {
         this.sweepInterval = setInterval(() => {
-            this.cleanupIdleSessions().catch(() => {});
+            this.cleanupIdleSessions().catch(() => { });
         }, 15_000);
         if (typeof this.sweepInterval.unref === "function") {
             this.sweepInterval.unref();
@@ -206,13 +256,13 @@ class DoubaoBrowserService {
         }
         if (delayMs <= 0) {
             setImmediate(() => {
-                this.cleanupIdleSessions().catch(() => {});
+                this.cleanupIdleSessions().catch(() => { });
             });
             return;
         }
         this.idleTimer = setTimeout(() => {
             this.idleTimer = null;
-            this.cleanupIdleSessions().catch(() => {});
+            this.cleanupIdleSessions().catch(() => { });
         }, delayMs + 100);
         if (typeof this.idleTimer.unref === "function") {
             this.idleTimer.unref();
@@ -235,7 +285,7 @@ class DoubaoBrowserService {
             for (const s of [...this.sessions.values()]) {
                 await this.closeSession(s);
             }
-            await oldBrowser.close().catch(() => {});
+            await oldBrowser.close().catch(() => { });
         }
         if (this.launchPromise) {
             return this.launchPromise;
@@ -249,16 +299,7 @@ class DoubaoBrowserService {
             const configuredPath = executableHint || AccountManager.getSettings().browserExecutablePath || "";
             const executablePath = BrowserProfileManager.resolveExecutablePath(configuredPath);
             const seed = deriveFingerprintSeed("doubao-browser", fingerprintSeed);
-            const windowArgs =
-                wantMode === "headless"
-                    ? [
-                          "--headless=new",
-                          "--disable-dev-shm-usage",
-                          ...(process.platform !== "win32" ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
-                      ]
-                    : wantMode === "visible"
-                    ? ["--window-size=1280,800"]
-                    : ["--window-position=-2400,-2400", "--window-size=1280,720"];
+            const windowArgs = resolveWindowArgs(wantMode);
 
             const args = [
                 "--no-first-run",
@@ -306,11 +347,132 @@ class DoubaoBrowserService {
             }
         }
         session.streams.clear();
+        if (session.mode === "cdp") {
+            // 仅断开 CDP 连接，不关闭用户已打开的持久化浏览器窗口
+            try {
+                await session.cdpBrowser?.close();
+            } catch {
+                // ignore
+            }
+            return;
+        }
         try {
             await session.context.close();
         } catch (err: any) {
             logger.warn(`[DoubaoBrowserService] 关闭浏览器上下文失败: ${err?.message || err}`);
         }
+    }
+
+    private attachSessionListeners(session: BrowserSession, key: string) {
+        // 自动捕获与轮换 mssdk 签发的真实 msToken（不拦截任何静态资源以保留完整环境指纹）
+        session.page.on("response", (res) => {
+            try {
+                const resUrl = res.url();
+                const xMsToken = res.headers()["x-ms-token"];
+                if (!xMsToken) return;
+                if (resUrl.includes("mssdk.bytedance.com") && xMsToken.length >= 120) {
+                    session.msToken = xMsToken;
+                } else if (resUrl.includes("/chat/completion") && xMsToken.length >= 140) {
+                    session.msToken = xMsToken;
+                }
+            } catch {
+                // ignore
+            }
+        });
+
+        session.page.once("close", () => {
+            for (const handle of [...session.streams.values()]) {
+                handle.cancel();
+                if (!handle.stream.destroyed) {
+                    handle.stream.destroy(new Error("浏览器页面已关闭"));
+                }
+            }
+            session.streams.clear();
+            if (this.sessions.get(key) === session) {
+                this.sessions.delete(key);
+            }
+        });
+    }
+
+    private async prepareDoubaoPage(session: BrowserSession, key: string, modeLabel: string) {
+        const page = session.page;
+        try {
+            const currentUrl = page.url() || "";
+            const alreadyOnDoubao = currentUrl.includes("doubao.com");
+            if (!alreadyOnDoubao) {
+                logger.info(`[DoubaoBrowserService] 正在为账号 [${key}] 加载豆包完整页面环境 (${modeLabel})...`);
+                await page.goto(DEFAULT_DOUBAO_CHAT_URL, {
+                    waitUntil: "domcontentloaded",
+                    timeout: 30_000,
+                });
+            } else {
+                logger.info(`[DoubaoBrowserService] 账号 [${key}] 复用已打开的豆包页面 (${modeLabel})`);
+            }
+
+            const maxWaitMs = alreadyOnDoubao ? 5_000 : 18_000;
+            const startWait = Date.now();
+            while (Date.now() - startWait < maxWaitMs) {
+                const hasBdms = await page
+                    .evaluate(() => typeof (window as any).bdms !== "undefined")
+                    .catch(() => false);
+                if (hasBdms && (session.msToken || alreadyOnDoubao)) {
+                    break;
+                }
+                await page.waitForTimeout(250);
+            }
+
+            const pageIds = await page
+                .evaluate(() => {
+                    let webId = "";
+                    try {
+                        webId = String(JSON.parse(localStorage.getItem("samantha_web_web_id") || "{}").web_id || "");
+                    } catch {
+                        // ignore
+                    }
+                    const fpMatch = document.cookie.match(/(?:^|;\s*)s_v_web_id=([^;]+)/);
+                    const msMatch = document.cookie.match(/(?:^|;\s*)msToken=([^;]+)/);
+                    return {
+                        webId,
+                        fp: fpMatch ? decodeURIComponent(fpMatch[1]) : "",
+                        msToken: msMatch ? decodeURIComponent(msMatch[1]) : "",
+                    };
+                })
+                .catch(() => ({ webId: "", fp: "", msToken: "" }));
+            session.pageFp = pageIds.fp || "";
+            session.pageWebId = pageIds.webId || "";
+            if (!session.msToken && pageIds.msToken && pageIds.msToken.length >= 120) {
+                session.msToken = pageIds.msToken;
+            }
+            if (!alreadyOnDoubao) {
+                try {
+                    await page.mouse.move(400, 400);
+                    await page.mouse.move(620, 480, { steps: 5 });
+                } catch {
+                    // ignore
+                }
+            }
+            logger.info(
+                `[DoubaoBrowserService] 账号 [${key}] 页面环境已就绪 (${modeLabel}, msToken=${session.msToken ? `len(${session.msToken.length})` : "none"
+                }, pageFp=${session.pageFp ? `${session.pageFp.slice(0, 18)}...` : "none"}, pageWebId=${session.pageWebId || "none"
+                })`
+            );
+        } catch (err: any) {
+            logger.warn(`[DoubaoBrowserService] 页面加载超时或异常，尝试继续执行 fetch: ${err?.message || err}`);
+        }
+    }
+
+    private async resolveBoundUserDataDir(context: AccountContext): Promise<string> {
+        const rawDir = String(context.browserUserDataDir || "").trim();
+        if (!rawDir) return "";
+        const resolved = path.resolve(rawDir);
+        try {
+            if (await fs.pathExists(resolved)) {
+                return resolved;
+            }
+        } catch {
+            // ignore
+        }
+        return "";
     }
 
     private async getOrCreateSession(context: AccountContext): Promise<BrowserSession> {
@@ -320,14 +482,27 @@ class DoubaoBrowserService {
         const existing = this.sessions.get(key);
 
         if (existing && !existing.page.isClosed()) {
-            const modeMatches = this.currentWindowMode === wantMode || this.getTotalActiveRequests() > 0;
-            if (modeMatches && (existing.cookieSignature === cookieSignature || existing.activeRequests > 0)) {
-                existing.lastUsed = Date.now();
-                return existing;
-            }
-            if (modeMatches) {
-                logger.info(`[DoubaoBrowserService] 检测到账号 [${key}] Cookie 已更新，重建上下文`);
-                await this.closeSession(existing);
+            const cdpAlive = existing.mode !== "cdp" || Boolean(existing.cdpBrowser?.isConnected());
+            if (!cdpAlive) {
+                this.sessions.delete(key);
+            } else {
+                const modeMatches =
+                    existing.mode === "cdp" ||
+                    existing.windowMode === wantMode ||
+                    this.getTotalActiveRequests() > 0;
+                if (modeMatches && (existing.mode === "cdp" || existing.cookieSignature === cookieSignature || existing.activeRequests > 0)) {
+                    existing.lastUsed = Date.now();
+                    return existing;
+                }
+                if (modeMatches) {
+                    logger.info(`[DoubaoBrowserService] 检测到账号 [${key}] Cookie 已更新，重建上下文`);
+                    await this.closeSession(existing);
+                } else {
+                    logger.info(
+                        `[DoubaoBrowserService] 检测到窗口模式变更 (${existing.windowMode} -> ${wantMode})，重建账号 [${key}] 上下文`
+                    );
+                    await this.closeSession(existing);
+                }
             }
         } else if (existing) {
             this.sessions.delete(key);
@@ -340,6 +515,120 @@ class DoubaoBrowserService {
 
         const initPromise = (async () => {
             const seed = deriveFingerprintSeed(key, context.browserFingerprintSeed);
+            const userDataDir = await this.resolveBoundUserDataDir(context);
+
+            // 路径 A：已绑定的持久化浏览器档案正在运行 -> 通过 DevToolsActivePort 附加 CDP（不抢锁、空闲不关窗）
+            if (userDataDir) {
+                const wsEndpoint = await readDevToolsWsEndpoint(userDataDir);
+                if (wsEndpoint) {
+                    try {
+                        logger.info(`[DoubaoBrowserService] 检测到账号 [${key}] 绑定浏览器档案已在运行，附加 CDP: ${userDataDir}`);
+                        const cdpBrowser = await chromium.connectOverCDP(wsEndpoint);
+                        const browserContext = cdpBrowser.contexts()[0];
+                        if (!browserContext) {
+                            await cdpBrowser.close().catch(() => { });
+                            throw new Error("CDP 上下文为空");
+                        }
+                        const existingPages = browserContext.pages();
+                        const page =
+                            existingPages.find((p) => !p.isClosed() && (p.url() || "").includes("doubao.com")) ||
+                            (await browserContext.newPage());
+                        const session: BrowserSession = {
+                            key,
+                            mode: "cdp",
+                            context: browserContext,
+                            cdpBrowser,
+                            page,
+                            windowMode: wantMode,
+                            lastUsed: Date.now(),
+                            activeRequests: 0,
+                            cookieSignature,
+                            msToken: context.msToken || "",
+                            pageFp: "",
+                            pageWebId: "",
+                            streams: new Map<string, ActiveStreamHandle>(),
+                        };
+                        cdpBrowser.on("disconnected", () => {
+                            if (this.sessions.get(key) === session) {
+                                this.sessions.delete(key);
+                            }
+                        });
+                        this.attachSessionListeners(session, key);
+                        await this.prepareDoubaoPage(session, key, "mode=cdp");
+                        this.sessions.set(key, session);
+                        return session;
+                    } catch (err: any) {
+                        logger.warn(
+                            `[DoubaoBrowserService] CDP 附加账号 [${key}] 失败，回退启动检查: ${err?.message || err}`
+                        );
+                    }
+                }
+            }
+
+            // 路径 B：已绑定的持久化浏览器档案未运行 -> 直接 launchPersistentContext 启动该档案
+            if (userDataDir) {
+                const [{ default: AccountManager }, { default: BrowserProfileManager }] = await Promise.all([
+                    import("@/lib/account-manager.ts"),
+                    import("@/lib/browser-profile-manager.ts"),
+                ]);
+                const configuredPath =
+                    context.browserExecutablePath || AccountManager.getSettings().browserExecutablePath || "";
+                const executablePath = BrowserProfileManager.resolveExecutablePath(configuredPath);
+                const wantHeadless = wantMode === "headless";
+                const args = [
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-blink-features=AutomationControlled",
+                    "--remote-debugging-port=0",
+                    `--fingerprint=${seed}`,
+                    "--fingerprint-platform=windows",
+                    "--fingerprint-brand=Chrome",
+                    ...resolveWindowArgs(wantMode),
+                ];
+
+                logger.info(
+                    `[DoubaoBrowserService] 复用持久化浏览器档案启动账号 [${key}] (mode=persistent/${wantMode}, seed=${seed}): ${userDataDir}`
+                );
+                const browserContext = await chromium.launchPersistentContext(userDataDir, {
+                    executablePath,
+                    headless: wantHeadless,
+                    ignoreDefaultArgs: ["--enable-automation"],
+                    viewport: { width: 1280, height: 720 },
+                    locale: "zh-CN",
+                    timezoneId: "Asia/Shanghai",
+                    args,
+                });
+                const existingPages = browserContext.pages();
+                const page =
+                    existingPages.find((p) => !p.isClosed() && (p.url() || "").includes("doubao.com")) ||
+                    existingPages.find((p) => !p.isClosed()) ||
+                    (await browserContext.newPage());
+                const session: BrowserSession = {
+                    key,
+                    mode: "persistent",
+                    context: browserContext,
+                    page,
+                    windowMode: wantMode,
+                    lastUsed: Date.now(),
+                    activeRequests: 0,
+                    cookieSignature,
+                    msToken: context.msToken || "",
+                    pageFp: "",
+                    pageWebId: "",
+                    streams: new Map<string, ActiveStreamHandle>(),
+                };
+                browserContext.once("close", () => {
+                    if (this.sessions.get(key) === session) {
+                        this.sessions.delete(key);
+                    }
+                });
+                this.attachSessionListeners(session, key);
+                await this.prepareDoubaoPage(session, key, `mode=persistent/${wantMode}`);
+                this.sessions.set(key, session);
+                return session;
+            }
+
+            // 路径 C：无绑定档案的纯 sessionid 账号 -> 回退临时共享浏览器上下文
             const browser = await this.getBrowser(context.browserExecutablePath, seed);
             const browserContext = await browser.newContext({
                 viewport: { width: 1280, height: 720 },
@@ -370,10 +659,13 @@ class DoubaoBrowserService {
             }
 
             const page = await browserContext.newPage();
+            const modeLabel = `mode=ephemeral/${this.currentWindowMode || wantMode}`;
             const session: BrowserSession = {
                 key,
+                mode: "ephemeral",
                 context: browserContext,
                 page,
+                windowMode: this.currentWindowMode || wantMode,
                 lastUsed: Date.now(),
                 activeRequests: 0,
                 cookieSignature,
@@ -382,85 +674,8 @@ class DoubaoBrowserService {
                 pageWebId: "",
                 streams: new Map<string, ActiveStreamHandle>(),
             };
-
-            // 自动捕获与轮换 mssdk 签发的真实 msToken（不拦截任何静态资源以保留完整环境指纹）
-            page.on("response", (res) => {
-                try {
-                    const resUrl = res.url();
-                    const xMsToken = res.headers()["x-ms-token"];
-                    if (!xMsToken) return;
-                    if (resUrl.includes("mssdk.bytedance.com") && xMsToken.length >= 120) {
-                        session.msToken = xMsToken;
-                    } else if (resUrl.includes("/chat/completion") && xMsToken.length >= 140) {
-                        session.msToken = xMsToken;
-                    }
-                } catch {
-                    // ignore
-                }
-            });
-
-            page.once("close", () => {
-                for (const handle of [...session.streams.values()]) {
-                    handle.cancel();
-                    if (!handle.stream.destroyed) {
-                        handle.stream.destroy(new Error("浏览器页面已关闭"));
-                    }
-                }
-                session.streams.clear();
-                this.sessions.delete(key);
-            });
-
-            const modeLabel = this.currentWindowMode || wantMode;
-            try {
-                logger.info(`[DoubaoBrowserService] 正在为账号 [${key}] 加载豆包完整页面环境 (mode=${modeLabel})...`);
-                await page.goto(DEFAULT_DOUBAO_CHAT_URL, {
-                    waitUntil: "domcontentloaded",
-                    timeout: 30_000,
-                });
-                const startWait = Date.now();
-                while (Date.now() - startWait < 18_000) {
-                    const hasBdms = await page
-                        .evaluate(() => typeof (window as any).bdms !== "undefined")
-                        .catch(() => false);
-                    if (hasBdms && session.msToken) {
-                        break;
-                    }
-                    await page.waitForTimeout(250);
-                }
-                const pageIds = await page
-                    .evaluate(() => {
-                        let webId = "";
-                        try {
-                            webId = String(JSON.parse(localStorage.getItem("samantha_web_web_id") || "{}").web_id || "");
-                        } catch {
-                            // ignore
-                        }
-                        const fpMatch = document.cookie.match(/(?:^|;\s*)s_v_web_id=([^;]+)/);
-                        return {
-                            webId,
-                            fp: fpMatch ? decodeURIComponent(fpMatch[1]) : "",
-                        };
-                    })
-                    .catch(() => ({ webId: "", fp: "" }));
-                session.pageFp = pageIds.fp || "";
-                session.pageWebId = pageIds.webId || "";
-                try {
-                    await page.mouse.move(400, 400);
-                    await page.mouse.move(620, 480, { steps: 5 });
-                } catch {
-                    // ignore
-                }
-                logger.info(
-                    `[DoubaoBrowserService] 账号 [${key}] 页面环境已就绪 (mode=${modeLabel}, msToken=${
-                        session.msToken ? `len(${session.msToken.length})` : "none"
-                    }, pageFp=${session.pageFp ? `${session.pageFp.slice(0, 18)}...` : "none"}, pageWebId=${
-                        session.pageWebId || "none"
-                    })`
-                );
-            } catch (err: any) {
-                logger.warn(`[DoubaoBrowserService] 页面加载超时或异常，尝试继续执行 fetch: ${err?.message || err}`);
-            }
-
+            this.attachSessionListeners(session, key);
+            await this.prepareDoubaoPage(session, key, modeLabel);
             this.sessions.set(key, session);
             return session;
         })();
@@ -495,7 +710,7 @@ class DoubaoBrowserService {
             if (session.pageFp) {
                 urlObj.searchParams.set("fp", session.pageFp);
             }
-            if (session.pageWebId && !hasStoredCookies) {
+            if (session.pageWebId && (!hasStoredCookies || session.mode !== "ephemeral")) {
                 urlObj.searchParams.set("web_id", session.pageWebId);
                 urlObj.searchParams.set("tea_uuid", session.pageWebId);
                 urlObj.searchParams.set("device_id", session.pageWebId);
@@ -511,11 +726,11 @@ class DoubaoBrowserService {
             alignedData === undefined || alignedData === null
                 ? undefined
                 : typeof alignedData === "string"
-                ? alignedData
-                : JSON.stringify(alignedData);
+                    ? alignedData
+                    : JSON.stringify(alignedData);
         const upperMethod = (method || "GET").toUpperCase();
         const timeoutMs = Math.max(5000, Number(options.timeout || 60_000));
-        const modeLabel = this.currentWindowMode || "offscreen";
+        const modeLabel = session.mode === "cdp" ? "cdp" : `${session.mode}/${session.windowMode}`;
         const pathname = (() => {
             try {
                 return new URL(finalUrl).pathname;
@@ -525,8 +740,7 @@ class DoubaoBrowserService {
         })();
 
         logger.info(
-            `[DoubaoBrowserService] 发起浏览器请求 ${upperMethod} ${pathname} (mode=${modeLabel}, msToken=${
-                msTokenLen > 0 ? `len(${msTokenLen})` : "none"
+            `[DoubaoBrowserService] 发起浏览器请求 ${upperMethod} ${pathname} (mode=${modeLabel}, msToken=${msTokenLen > 0 ? `len(${msTokenLen})` : "none"
             })`
         );
 
@@ -611,7 +825,7 @@ class DoubaoBrowserService {
             session.lastUsed = Date.now();
             this.getIdleCloseMs()
                 .then((idleMs) => this.scheduleIdleCleanup(idleMs))
-                .catch(() => {});
+                .catch(() => { });
         };
 
         const cleanupRemoteStream = () => {
@@ -624,7 +838,7 @@ class DoubaoBrowserService {
                     if (state) {
                         state.cancelled = true;
                         try {
-                            state.reader?.cancel?.().catch(() => {});
+                            state.reader?.cancel?.().catch(() => { });
                         } catch {
                             // ignore
                         }
@@ -636,7 +850,7 @@ class DoubaoBrowserService {
                         delete store[id];
                     }
                 }, reqId)
-                .catch(() => {});
+                .catch(() => { });
         };
 
         const cancel = () => {
@@ -678,7 +892,7 @@ class DoubaoBrowserService {
                     const abortTimer = setTimeout(() => {
                         state.cancelled = true;
                         try {
-                            state.reader?.cancel?.().catch(() => {});
+                            state.reader?.cancel?.().catch(() => { });
                         } catch {
                             // ignore
                         }
@@ -882,7 +1096,11 @@ class DoubaoBrowserService {
         const now = Date.now();
         for (const session of [...this.sessions.values()]) {
             if (session.activeRequests === 0 && now - session.lastUsed >= idleMs) {
-                logger.info(`[DoubaoBrowserService] 清理空闲浏览器上下文: ${session.key}`);
+                if (session.mode === "cdp") {
+                    logger.info(`[DoubaoBrowserService] 断开空闲 CDP 连接 (保留用户浏览器窗口): ${session.key}`);
+                } else {
+                    logger.info(`[DoubaoBrowserService] 清理空闲浏览器上下文 (${session.mode}): ${session.key}`);
+                }
                 await this.closeSession(session);
             }
         }

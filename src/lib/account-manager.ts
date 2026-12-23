@@ -64,7 +64,7 @@ export interface Account {
   token: string;
   name: string;
   enabled: boolean;
-  
+
   // 类型与权重
   type: AccountType;
   weight: number;
@@ -97,11 +97,11 @@ export interface Account {
   sessionIdSource?: string;
   targetUrl?: string;
   enableProbe?: boolean;
-  
+
   // 渠道支持的模型列表，例如 "doubao,doubao-pro"
-  models?: string; 
+  models?: string;
   // 模型重定向映射 JSON，例如 {"doubao-image": "Seedream 4.5"}
-  modelMapping?: string; 
+  modelMapping?: string;
   // 备注，用于区分同一渠道下的不同 Key
   remark?: string;
   // 关联的浏览器档案账号 ID（用于浏览器同步 Cookie 后自动回写渠道 Token）
@@ -120,14 +120,14 @@ export interface Account {
   limitImage: number;
   limitVideo: number;
   limitMusic: number;
-  
+
   usageChat: number;
   usageImage: number;
   usageVideo: number;
   usageMusic: number;
-  
+
   totalUsage: number; // 总调用次数
-  
+
   // Token 用量统计
   totalPromptTokens: number;
   totalCompletionTokens: number;
@@ -137,7 +137,7 @@ export interface Account {
   lastUsed?: number;
   cooldownUntil?: number;   // 状态码策略导致的长冷却
   cooldownReason?: string;
-  
+
   // 健康检查
   lastHealthCheck?: number;
   healthStatus?: "healthy" | "unhealthy";
@@ -313,72 +313,72 @@ class AccountManager extends EventEmitter {
   private saveScheduled: Promise<void> | null = null;
 
   // 队列中需要记录请求类型与已排除的失败账号
-  private queue: Array<{ 
-      type: RequestType;
-      modelId?: string;
-      excludeAccountIds?: Set<string>;
-      resolve: (account: Account) => void; 
-      reject: (err: any) => void 
+  private queue: Array<{
+    type: RequestType;
+    modelId?: string;
+    excludeAccountIds?: Set<string>;
+    resolve: (account: Account) => void;
+    reject: (err: any) => void
   }> = [];
 
   /**
    * 当模型管理页面手动修改某模型的提供者列表时，仅增量同步该单个模型到对应渠道的所有账号
    */
   public async applyModelProviderDiff(modelId: string, addedProviders: string[], removedProviders: string[]) {
-      if (!modelId) return;
-      let modified = false;
-      const addedLower = new Set(addedProviders.map(p => p.toLowerCase()));
-      const removedLower = new Set(removedProviders.map(p => p.toLowerCase()));
+    if (!modelId) return;
+    let modified = false;
+    const addedLower = new Set(addedProviders.map(p => p.toLowerCase()));
+    const removedLower = new Set(removedProviders.map(p => p.toLowerCase()));
 
-      this.accounts.forEach(acc => {
-          if (this.isBrowserManagedAccount(acc)) return;
-          const chLower = (acc.name || "").toLowerCase();
-          if (!chLower) return;
+    this.accounts.forEach(acc => {
+      if (this.isBrowserManagedAccount(acc)) return;
+      const chLower = (acc.name || "").toLowerCase();
+      if (!chLower) return;
 
-          if (addedLower.has(chLower)) {
-              const list = parseModelList(acc.models);
-              if (!list.includes(modelId)) {
-                  list.push(modelId);
-                  acc.models = list.join(', ');
-                  modified = true;
-              }
-          } else if (removedLower.has(chLower)) {
-              const list = parseModelList(acc.models);
-              const filtered = list.filter(m => m !== modelId);
-              if (filtered.length !== list.length) {
-                  acc.models = filtered.join(', ');
-                  modified = true;
-              }
-          }
-      });
-
-      if (modified) {
-          await this.saveAccounts();
-          logger.info(`[AccountManager] 已按模型 [${modelId}] 的提供者变更增量同步渠道模型列表`);
+      if (addedLower.has(chLower)) {
+        const list = parseModelList(acc.models);
+        if (!list.includes(modelId)) {
+          list.push(modelId);
+          acc.models = list.join(', ');
+          modified = true;
+        }
+      } else if (removedLower.has(chLower)) {
+        const list = parseModelList(acc.models);
+        const filtered = list.filter(m => m !== modelId);
+        if (filtered.length !== list.length) {
+          acc.models = filtered.join(', ');
+          modified = true;
+        }
       }
+    });
+
+    if (modified) {
+      await this.saveAccounts();
+      logger.info(`[AccountManager] 已按模型 [${modelId}] 的提供者变更增量同步渠道模型列表`);
+    }
   }
 
   /**
    * 当模型管理页面删除某个模型时，从所有账号的支持模型列表中一并清理
    */
   public async removeModelFromAllAccounts(modelId: string) {
-      if (!modelId) return;
-      let modified = false;
+    if (!modelId) return;
+    let modified = false;
 
-      this.accounts.forEach(acc => {
-          if (this.isBrowserManagedAccount(acc)) return;
-          const list = parseModelList(acc.models);
-          const filtered = list.filter(m => m !== modelId);
-          if (filtered.length !== list.length) {
-              acc.models = filtered.join(', ');
-              modified = true;
-          }
-      });
-
-      if (modified) {
-          await this.saveAccounts();
-          logger.info(`[AccountManager] 已从所有账号中移除已删除模型: ${modelId}`);
+    this.accounts.forEach(acc => {
+      if (this.isBrowserManagedAccount(acc)) return;
+      const list = parseModelList(acc.models);
+      const filtered = list.filter(m => m !== modelId);
+      if (filtered.length !== list.length) {
+        acc.models = filtered.join(', ');
+        modified = true;
       }
+    });
+
+    if (modified) {
+      await this.saveAccounts();
+      logger.info(`[AccountManager] 已从所有账号中移除已删除模型: ${modelId}`);
+    }
   }
 
   constructor() {
@@ -398,19 +398,19 @@ class AccountManager extends EventEmitter {
 
     // 账号健康检查：每 30 分钟执行一次
     new cron.CronJob('0 */30 * * * *', () => {
-        if (this.settings.enableHealthCheck !== false) {
-            this.checkAllAccountsHealth();
-        }
+      if (this.settings.enableHealthCheck !== false) {
+        this.checkAllAccountsHealth();
+      }
     }, null, true);
 
     // 浏览器档案探活：每分钟检查一次是否到期
     new cron.CronJob("0 * * * * *", () => {
-        const intervalMinutes = Number(this.settings.browserProbeIntervalMinutes || 0);
-        if (intervalMinutes > 0) {
-            this.probeBrowserAccountsIfDue().catch(err => {
-                logger.error("[AccountManager] 浏览器档案定时探活失败:", err);
-            });
-        }
+      const intervalMinutes = Number(this.settings.browserProbeIntervalMinutes || 0);
+      if (intervalMinutes > 0) {
+        this.probeBrowserAccountsIfDue().catch(err => {
+          logger.error("[AccountManager] 浏览器档案定时探活失败:", err);
+        });
+      }
     }, null, true);
 
     logger.success("[AccountManager] 初始化完成，已启动定时任务");
@@ -425,14 +425,14 @@ class AccountManager extends EventEmitter {
     const browserProbeAccounts = this.getBrowserProbeAccounts();
     logger.info(
       "[AccountManager] 系统初始化完成，已加载 API 渠道账号 " +
-        apiAccountsCount +
-        " 个，浏览器档案账号 " +
-        browserAccountsCount +
-        " 个（其中参与探活 " +
-        browserProbeAccounts.length +
-        " 个），浏览器探活间隔：" +
-        (this.settings.browserProbeIntervalMinutes || 0) +
-        " 分钟"
+      apiAccountsCount +
+      " 个，浏览器档案账号 " +
+      browserAccountsCount +
+      " 个（其中参与探活 " +
+      browserProbeAccounts.length +
+      " 个），浏览器探活间隔：" +
+      (this.settings.browserProbeIntervalMinutes || 0) +
+      " 分钟"
     );
   }
 
@@ -569,10 +569,10 @@ class AccountManager extends EventEmitter {
         const loaded = await fs.readJson(SETTINGS_FILE);
         // 兼容旧的 videoPollingTimeout 字段
         if (loaded.videoPollingTimeout !== undefined && loaded.videoTimeout === undefined) {
-             loaded.videoTimeout = loaded.videoPollingTimeout;
+          loaded.videoTimeout = loaded.videoPollingTimeout;
         }
         if (loaded.browserProbeIntervalMinutes === undefined && loaded.browserProbeIntervalHours !== undefined) {
-             loaded.browserProbeIntervalMinutes = Number(loaded.browserProbeIntervalHours) * 60;
+          loaded.browserProbeIntervalMinutes = Number(loaded.browserProbeIntervalHours) * 60;
         }
         delete loaded.enableKeepAlive;
         delete loaded.keepAliveIntervalMinutes;
@@ -693,33 +693,33 @@ class AccountManager extends EventEmitter {
     if (type === 'music' && a.isMusic === false) return false;
 
     if (modelId) {
-        // 1. 若账号配置了显式的模型列表 (models)，必须在列表中（支持原模型名、映射后的后端模型名或视频默认渠道名）
-        if (a.models && a.models.trim().length > 0) {
-            const supportedModels = a.models.split(/[,，]/).map(m => m.trim());
-            const mappedModel = this.getMappedModel(a.id, modelId);
-            const isVideoAlias = type === 'video' && ['sdmini', 'sdfast', 'seedance_v2.0_mini', 'seedance_v2.0', 'seedance_v2.0_std'].includes((mappedModel || modelId).toLowerCase());
-            const matched = supportedModels.includes(modelId) ||
-                            (!!mappedModel && supportedModels.includes(mappedModel)) ||
-                            (isVideoAlias && supportedModels.includes('doubao-video'));
-            if (!matched) return false;
-        } else {
-            // 2. 若账号 models 字段留空：默认仅匹配属于自己渠道 (owned_by / channelType) 的模型！
-            const modelConfig = ModelManager.getModelConfig(modelId);
-            const ownedBy = (modelConfig?.owned_by || "").toLowerCase();
-            const channelType = (a.type || "doubao").toLowerCase();
+      // 1. 若账号配置了显式的模型列表 (models)，必须在列表中（支持原模型名、映射后的后端模型名或视频默认渠道名）
+      if (a.models && a.models.trim().length > 0) {
+        const supportedModels = a.models.split(/[,，]/).map(m => m.trim());
+        const mappedModel = this.getMappedModel(a.id, modelId);
+        const isVideoAlias = type === 'video' && ['sdmini', 'sdfast', 'seedance_v2.0_mini', 'seedance_v2.0', 'seedance_v2.0_std'].includes((mappedModel || modelId).toLowerCase());
+        const matched = supportedModels.includes(modelId) ||
+          (!!mappedModel && supportedModels.includes(mappedModel)) ||
+          (isVideoAlias && supportedModels.includes('doubao-video'));
+        if (!matched) return false;
+      } else {
+        // 2. 若账号 models 字段留空：默认仅匹配属于自己渠道 (owned_by / channelType) 的模型！
+        const modelConfig = ModelManager.getModelConfig(modelId);
+        const ownedBy = (modelConfig?.owned_by || "").toLowerCase();
+        const channelType = (a.type || "doubao").toLowerCase();
 
-            if (channelType === "douyin-miaoxiang") {
-                if (!ownedBy.includes("douyin-miaoxiang") && !ownedBy.includes("miaoxiang")) return false;
-            } else if (channelType === "jimeng") {
-                if (!ownedBy.includes("jimeng") && !this.isJimengModel(modelId)) return false;
-            } else if (channelType === "doubao") {
-                if (ownedBy.includes("douyin-miaoxiang") || ownedBy.includes("miaoxiang") || ownedBy.includes("jimeng") || ownedBy.includes("openai")) {
-                    return false;
-                }
-            } else if (channelType === "openai") {
-                if (a.capability && a.capability !== type) return false;
-            }
+        if (channelType === "douyin-miaoxiang") {
+          if (!ownedBy.includes("douyin-miaoxiang") && !ownedBy.includes("miaoxiang")) return false;
+        } else if (channelType === "jimeng") {
+          if (!ownedBy.includes("jimeng") && !this.isJimengModel(modelId)) return false;
+        } else if (channelType === "doubao") {
+          if (ownedBy.includes("douyin-miaoxiang") || ownedBy.includes("miaoxiang") || ownedBy.includes("jimeng") || ownedBy.includes("openai")) {
+            return false;
+          }
+        } else if (channelType === "openai") {
+          if (a.capability && a.capability !== type) return false;
         }
+      }
     }
 
     return true;
@@ -727,20 +727,20 @@ class AccountManager extends EventEmitter {
 
   // 计算某类服务或特定模型的总剩余额度；如果是无限则返回一个极大值
   public getTotalRemainingUsage(type: RequestType = 'chat', modelId?: string): number {
-      const isJimeng = this.isJimengModel(modelId);
-      if (isJimeng) {
-          // 即梦模型的额度不受系统限制，直接返回极大值以绕过额度校验
-          return 999999;
-      }
-      return this.accounts
-          .filter(a => this.isAccountSupportingModel(a, type, modelId))
-          .reduce((sum, a) => {
-              if (type === 'chat') return a.limitChat === -1 ? sum + 999999 : sum + Math.max(0, a.limitChat - a.usageChat);
-              if (type === 'image') return sum + Math.max(0, a.limitImage - a.usageImage);
-              if (type === 'video') return sum + Math.max(0, a.limitVideo - a.usageVideo);
-              if (type === 'music') return sum + Math.max(0, a.limitMusic - a.usageMusic);
-              return sum;
-          }, 0);
+    const isJimeng = this.isJimengModel(modelId);
+    if (isJimeng) {
+      // 即梦模型的额度不受系统限制，直接返回极大值以绕过额度校验
+      return 999999;
+    }
+    return this.accounts
+      .filter(a => this.isAccountSupportingModel(a, type, modelId))
+      .reduce((sum, a) => {
+        if (type === 'chat') return a.limitChat === -1 ? sum + 999999 : sum + Math.max(0, a.limitChat - a.usageChat);
+        if (type === 'image') return sum + Math.max(0, a.limitImage - a.usageImage);
+        if (type === 'video') return sum + Math.max(0, a.limitVideo - a.usageVideo);
+        if (type === 'music') return sum + Math.max(0, a.limitMusic - a.usageMusic);
+        return sum;
+      }, 0);
   }
 
   private tryGetAvailableAccount(type: RequestType, modelId?: string, excludeAccountIds?: Set<string>): Account | null {
@@ -752,22 +752,22 @@ class AccountManager extends EventEmitter {
 
     // 第一步：筛选出所有当前符合条件的账号
     for (const a of this.accounts) {
-        if (excludeAccountIds && excludeAccountIds.has(a.id)) continue;
-        if (!this.isAccountSupportingModel(a, type, modelId)) continue;
-        
-        // 检查状态码策略或限流导致的冷却
-        if (a.cooldownUntil && a.cooldownUntil > now) continue;
+      if (excludeAccountIds && excludeAccountIds.has(a.id)) continue;
+      if (!this.isAccountSupportingModel(a, type, modelId)) continue;
 
-        // 检查运行时状态（BUSY/COOLDOWN）
-        if (a.status !== AccountStatus.IDLE) continue;
+      // 检查状态码策略或限流导致的冷却
+      if (a.cooldownUntil && a.cooldownUntil > now) continue;
 
-        // 检查对应额度
-        if (type === 'chat' && a.limitChat !== -1 && a.usageChat >= a.limitChat) continue;
-        if (type === 'image' && a.usageImage >= a.limitImage) continue;
-        if (type === 'video' && a.usageVideo >= a.limitVideo) continue;
-        if (type === 'music' && a.usageMusic >= a.limitMusic) continue;
-        
-        availableAccounts.push(a);
+      // 检查运行时状态（BUSY/COOLDOWN）
+      if (a.status !== AccountStatus.IDLE) continue;
+
+      // 检查对应额度
+      if (type === 'chat' && a.limitChat !== -1 && a.usageChat >= a.limitChat) continue;
+      if (type === 'image' && a.usageImage >= a.limitImage) continue;
+      if (type === 'video' && a.usageVideo >= a.limitVideo) continue;
+      if (type === 'music' && a.usageMusic >= a.limitMusic) continue;
+
+      availableAccounts.push(a);
     }
 
     if (availableAccounts.length === 0) return null;
@@ -783,26 +783,26 @@ class AccountManager extends EventEmitter {
       const capableAccounts = this.accounts.filter(a => this.isAccountSupportingModel(a, type, modelId));
 
       if (capableAccounts.length === 0) {
-          return reject(
-              new APIException([-403, "暂无启用的渠道支持 [" + type + (modelId ? ":" + modelId : "") + "]"])
-          );
+        return reject(
+          new APIException([-403, "暂无启用的渠道支持 [" + type + (modelId ? ":" + modelId : "") + "]"])
+        );
       }
 
       if (excludeAccountIds && excludeAccountIds.size > 0) {
-          const remainingCandidates = capableAccounts.filter(a => !excludeAccountIds.has(a.id));
-          if (remainingCandidates.length === 0) {
-              return reject(
-                  new APIException([-429, "所有支持 [" + type + (modelId ? ":" + modelId : "") + "] 的账号均已在本轮重试中失败"])
-              );
-          }
+        const remainingCandidates = capableAccounts.filter(a => !excludeAccountIds.has(a.id));
+        if (remainingCandidates.length === 0) {
+          return reject(
+            new APIException([-429, "所有支持 [" + type + (modelId ? ":" + modelId : "") + "] 的账号均已在本轮重试中失败"])
+          );
+        }
       }
 
       // 2. 检查这些支持账号的剩余额度
       const remaining = this.getTotalRemainingUsage(type, modelId);
       if (remaining <= 0) {
-          return reject(
-              new APIException([-403, "今日 [" + type + (modelId ? ":" + modelId : "") + "] 的系统额度已耗尽"])
-          );
+        return reject(
+          new APIException([-403, "今日 [" + type + (modelId ? ":" + modelId : "") + "] 的系统额度已耗尽"])
+        );
       }
 
       // 3. 尝试获取空闲账号
@@ -854,11 +854,11 @@ class AccountManager extends EventEmitter {
     if (!token) return;
     let account = this.accounts.find(a => a.id === token && !this.isBrowserManagedAccount(a));
     if (!account) {
-        account = this.accounts.find(a => a.token === token && !this.isBrowserManagedAccount(a));
+      account = this.accounts.find(a => a.token === token && !this.isBrowserManagedAccount(a));
     }
     if (!account) {
-        logger.warn(`[STATUS_CHANGE] [AccountManager] releaseToken 未找到对应的账号, 无法解除繁忙. Token: ${this.maskValue(token)}`);
-        return;
+      logger.warn(`[STATUS_CHANGE] [AccountManager] releaseToken 未找到对应的账号, 无法解除繁忙. Token: ${this.maskValue(token)}`);
+      return;
     }
 
     const oldStatus = account.status;
@@ -868,16 +868,16 @@ class AccountManager extends EventEmitter {
     setTimeout(() => {
       let currentInArray = this.accounts.find(a => a.id === token && !this.isBrowserManagedAccount(a));
       if (!currentInArray) {
-          currentInArray = this.accounts.find(a => a.token === token && !this.isBrowserManagedAccount(a));
+        currentInArray = this.accounts.find(a => a.token === token && !this.isBrowserManagedAccount(a));
       }
       const isSameRef = currentInArray === account;
       const oldCooldownStatus = currentInArray ? currentInArray.status : 'unknown';
-      
+
       account.status = AccountStatus.IDLE;
       if (currentInArray) {
         currentInArray.status = AccountStatus.IDLE;
       }
-      
+
       logger.info(`[STATUS_CHANGE] [AccountManager] 账号 [${account.name}] (ID: ${account.id}) 【冷却结束，恢复 IDLE 状态】, 数组中旧状态: ${oldCooldownStatus}, 数组中新状态: ${currentInArray?.status}. 是否同一个对象引用: ${isSameRef}`);
       this.processQueue();
     }, this.settings.cooldownTime);
@@ -888,16 +888,16 @@ class AccountManager extends EventEmitter {
 
     // 遍历队列，尽可能多地派发当前可满足的所有等待请求
     for (let i = 0; i < this.queue.length; i++) {
-        const req = this.queue[i];
-        const account = this.tryGetAvailableAccount(req.type, req.modelId, req.excludeAccountIds);
-        
-        if (account) {
-            this.queue.splice(i, 1);
-            i--;
-            this.lockAccount(account, req.type);
-            req.resolve(account);
-            logger.info("[AccountManager] 队列请求 [" + req.type + "] 已分配给账号 [" + account.name + "]");
-        }
+      const req = this.queue[i];
+      const account = this.tryGetAvailableAccount(req.type, req.modelId, req.excludeAccountIds);
+
+      if (account) {
+        this.queue.splice(i, 1);
+        i--;
+        this.lockAccount(account, req.type);
+        req.resolve(account);
+        logger.info("[AccountManager] 队列请求 [" + req.type + "] 已分配给账号 [" + account.name + "]");
+      }
     }
   }
 
@@ -909,64 +909,64 @@ class AccountManager extends EventEmitter {
   }
 
   public getAccountsData() {
-      const now = Date.now();
-      // 为前端补充剩余额度与真实冷却态（含 cooldownUntil 长冷却）
-      return this.accounts
+    const now = Date.now();
+    // 为前端补充剩余额度与真实冷却态（含 cooldownUntil 长冷却）
+    return this.accounts
       .filter(a => !this.isBrowserManagedAccount(a))
       .map(a => ({
-          ...a,
-          remainingChat: a.limitChat === -1 ? "unlimited" : Math.max(0, a.limitChat - a.usageChat),
-          remainingImage: Math.max(0, a.limitImage - a.usageImage),
-          remainingVideo: Math.max(0, a.limitVideo - a.usageVideo),
-          remainingMusic: Math.max(0, a.limitMusic - a.usageMusic),
-          status: this.getEffectiveAccountStatus(a, now)
+        ...a,
+        remainingChat: a.limitChat === -1 ? "unlimited" : Math.max(0, a.limitChat - a.usageChat),
+        remainingImage: Math.max(0, a.limitImage - a.usageImage),
+        remainingVideo: Math.max(0, a.limitVideo - a.usageVideo),
+        remainingMusic: Math.max(0, a.limitMusic - a.usageMusic),
+        status: this.getEffectiveAccountStatus(a, now)
       }));
   }
 
   public getBrowserAccountsData() {
-      return this.accounts
+    return this.accounts
       .filter(a => this.isBrowserManagedAccount(a))
       .map(a => ({
-          id: a.id,
-          name: a.name,
-          remark: a.remark,
-          enabled: a.enabled,
-          type: a.type,
-          targetUrl: a.targetUrl,
-          enableProbe: a.enableProbe !== false,
-          authMode: a.authMode,
-          browserProfileId: a.browserProfileId,
-          browserUserDataDir: a.browserUserDataDir,
-          browserExecutablePath: a.browserExecutablePath,
-          browserType: a.browserType,
-          browserFingerprintSeed: a.browserFingerprintSeed,
-          limitChat: a.limitChat,
-          limitImage: a.limitImage,
-          limitVideo: a.limitVideo,
-          limitMusic: a.limitMusic,
-          usageChat: a.usageChat,
-          usageImage: a.usageImage,
-          usageVideo: a.usageVideo,
-          usageMusic: a.usageMusic,
-          lastBrowserOpenAt: a.lastBrowserOpenAt,
-          lastSyncAt: a.lastSyncAt,
-          lastProbeAt: a.lastProbeAt,
-          lastProbeResult: a.lastProbeResult,
-          lastProbeError: a.lastProbeError,
-          lastLoginDetectedAt: a.lastLoginDetectedAt,
-          sessionIdSource: a.sessionIdSource,
-          status: a.status,
-          tokenSummary: this.maskValue(a.token),
-          ttwidSummary: this.maskCookieValue(a, ["ttwid"]),
-          sidGuardSummary: this.maskCookieValue(a, ["sid_guard"]),
-          uidTtSummary: this.maskCookieValue(a, ["uid_tt"]),
-          webIdSummary: this.maskValue(a.webId),
-          deviceIdSummary: this.maskValue(a.deviceId),
-          browserFingerprintSummary: this.summarizeBrowserFingerprint(a),
-          storageKeyCount: Object.keys(a.browserStorageState?.localStorage || {}).length,
+        id: a.id,
+        name: a.name,
+        remark: a.remark,
+        enabled: a.enabled,
+        type: a.type,
+        targetUrl: a.targetUrl,
+        enableProbe: a.enableProbe !== false,
+        authMode: a.authMode,
+        browserProfileId: a.browserProfileId,
+        browserUserDataDir: a.browserUserDataDir,
+        browserExecutablePath: a.browserExecutablePath,
+        browserType: a.browserType,
+        browserFingerprintSeed: a.browserFingerprintSeed,
+        limitChat: a.limitChat,
+        limitImage: a.limitImage,
+        limitVideo: a.limitVideo,
+        limitMusic: a.limitMusic,
+        usageChat: a.usageChat,
+        usageImage: a.usageImage,
+        usageVideo: a.usageVideo,
+        usageMusic: a.usageMusic,
+        lastBrowserOpenAt: a.lastBrowserOpenAt,
+        lastSyncAt: a.lastSyncAt,
+        lastProbeAt: a.lastProbeAt,
+        lastProbeResult: a.lastProbeResult,
+        lastProbeError: a.lastProbeError,
+        lastLoginDetectedAt: a.lastLoginDetectedAt,
+        sessionIdSource: a.sessionIdSource,
+        status: a.status,
+        tokenSummary: this.maskValue(a.token),
+        ttwidSummary: this.maskCookieValue(a, ["ttwid"]),
+        sidGuardSummary: this.maskCookieValue(a, ["sid_guard"]),
+        uidTtSummary: this.maskCookieValue(a, ["uid_tt"]),
+        webIdSummary: this.maskValue(a.webId),
+        deviceIdSummary: this.maskValue(a.deviceId),
+        browserFingerprintSummary: this.summarizeBrowserFingerprint(a),
+        storageKeyCount: Object.keys(a.browserStorageState?.localStorage || {}).length,
       }));
   }
-  
+
   public getSettings() {
     return this.settings;
   }
@@ -1051,34 +1051,34 @@ class AccountManager extends EventEmitter {
   }
 
   public getStats() {
-      const statsAccounts = this.accounts.filter(a => !this.isBrowserManagedAccount(a));
-      const browserAccounts = this.accounts.filter(a => this.isBrowserManagedAccount(a));
-      const usage = statsAccounts.reduce((sums, a) => ({
-          chat: sums.chat + (a.usageChat || 0),
-          image: sums.image + (a.usageImage || 0),
-          video: sums.video + (a.usageVideo || 0),
-          music: sums.music + (a.usageMusic || 0)
-      }), { chat: 0, image: 0, video: 0, music: 0 });
+    const statsAccounts = this.accounts.filter(a => !this.isBrowserManagedAccount(a));
+    const browserAccounts = this.accounts.filter(a => this.isBrowserManagedAccount(a));
+    const usage = statsAccounts.reduce((sums, a) => ({
+      chat: sums.chat + (a.usageChat || 0),
+      image: sums.image + (a.usageImage || 0),
+      video: sums.video + (a.usageVideo || 0),
+      music: sums.music + (a.usageMusic || 0)
+    }), { chat: 0, image: 0, video: 0, music: 0 });
 
-      const now = Date.now();
-      return {
-          totalAccounts: statsAccounts.length,
-          enabledAccounts: statsAccounts.filter(a => a.enabled).length,
-          totalBrowserAccounts: browserAccounts.length,
-          enabledBrowserAccounts: browserAccounts.filter(a => a.enabled).length,
-          statusCounts: {
-              idle: statsAccounts.filter(a => a.enabled && this.getEffectiveAccountStatus(a, now) === AccountStatus.IDLE).length,
-              busy: statsAccounts.filter(a => this.getEffectiveAccountStatus(a, now) === AccountStatus.BUSY).length,
-              cooldown: statsAccounts.filter(a => this.getEffectiveAccountStatus(a, now) === AccountStatus.COOLDOWN).length,
-          },
-          queue: this.queue.length,
-          totalRemainingChat: statsAccounts.reduce((sum, a) => a.limitChat === -1 ? sum + 999999 : sum + Math.max(0, a.limitChat - a.usageChat), 0),
-          totalRemainingImage: statsAccounts.reduce((sum, a) => sum + Math.max(0, a.limitImage - a.usageImage), 0),
-          totalRemainingVideo: statsAccounts.reduce((sum, a) => sum + Math.max(0, a.limitVideo - a.usageVideo), 0),
-          totalRemainingMusic: statsAccounts.reduce((sum, a) => sum + Math.max(0, a.limitMusic - a.usageMusic), 0),
-          totalTokens: statsAccounts.reduce((sum, a) => sum + (a.totalPromptTokens || 0) + (a.totalCompletionTokens || 0), 0),
-          usage: usage
-      };
+    const now = Date.now();
+    return {
+      totalAccounts: statsAccounts.length,
+      enabledAccounts: statsAccounts.filter(a => a.enabled).length,
+      totalBrowserAccounts: browserAccounts.length,
+      enabledBrowserAccounts: browserAccounts.filter(a => a.enabled).length,
+      statusCounts: {
+        idle: statsAccounts.filter(a => a.enabled && this.getEffectiveAccountStatus(a, now) === AccountStatus.IDLE).length,
+        busy: statsAccounts.filter(a => this.getEffectiveAccountStatus(a, now) === AccountStatus.BUSY).length,
+        cooldown: statsAccounts.filter(a => this.getEffectiveAccountStatus(a, now) === AccountStatus.COOLDOWN).length,
+      },
+      queue: this.queue.length,
+      totalRemainingChat: statsAccounts.reduce((sum, a) => a.limitChat === -1 ? sum + 999999 : sum + Math.max(0, a.limitChat - a.usageChat), 0),
+      totalRemainingImage: statsAccounts.reduce((sum, a) => sum + Math.max(0, a.limitImage - a.usageImage), 0),
+      totalRemainingVideo: statsAccounts.reduce((sum, a) => sum + Math.max(0, a.limitVideo - a.usageVideo), 0),
+      totalRemainingMusic: statsAccounts.reduce((sum, a) => sum + Math.max(0, a.limitMusic - a.usageMusic), 0),
+      totalTokens: statsAccounts.reduce((sum, a) => sum + (a.totalPromptTokens || 0) + (a.totalCompletionTokens || 0), 0),
+      usage: usage
+    };
   }
 
   /**
@@ -1090,15 +1090,15 @@ class AccountManager extends EventEmitter {
   private async syncModels(modelsStr: string, provider: string, mergePolicy: 'new' | 'merge' = 'merge') {
     if (!modelsStr || modelsStr.trim().length === 0) return;
     const modelIds = modelsStr.split(/[,，]/).map((m) => m.trim()).filter(m => m.length > 0);
-    
+
     for (const id of modelIds) {
       // merge 模式下，检查是否已经存在相同 backendModel 的模型
       let targetModelId = id;
       if (mergePolicy === 'merge') {
-          const existing = ModelManager.getAllModels().find(m => m.backendModel === id || m.id === id);
-          if (existing) {
-              targetModelId = existing.id;
-          }
+        const existing = ModelManager.getAllModels().find(m => m.backendModel === id || m.id === id);
+        if (existing) {
+          targetModelId = existing.id;
+        }
       }
 
       // 智能安全推断类型，防硬编码 chat 覆盖
@@ -1126,10 +1126,10 @@ class AccountManager extends EventEmitter {
   public async addAccount(token: string, name: string, limits: any = {}, extra: any = {}) {
     // 支持批量添加：如果 token 包含换行，则拆分为多个
     const tokens = token.split(/\r?\n/).map(t => t.trim()).filter(t => t.length > 0);
-    
+
     // 如果 token 为空，但属于兼容 API 或浏览器档案账号，也按单个处理
     if (tokens.length === 0 && (extra.apiKey || extra.authMode === "manual_browser_login")) {
-        tokens.push(""); 
+      tokens.push("");
     }
 
     if (tokens.length === 0) {
@@ -1146,70 +1146,70 @@ class AccountManager extends EventEmitter {
     const createdAccounts: Account[] = [];
 
     for (let i = 0; i < tokens.length; i++) {
-        const t = tokens[i];
-        const accountId = util.uuid();
-        const newAccount: Account = {
-          id: accountId,
-          token: t || accountId,
-          name: channelName,
-          remark: tokens.length > 1 ? `Key ${i + 1}` : (extra.remark || ''),
-          sourceBrowserAccountId: extra.sourceBrowserAccountId || "",
-          enabled: extra.enabled !== undefined ? !!extra.enabled : true,
-          type: extra.type || "doubao",
-          weight: extra.weight || 1,
-          baseUrl: extra.baseUrl || "",
-          apiKey: extra.apiKey || "",
-          capability: extra.capability || undefined,
-          modelName: extra.modelName || "",
-          models: extra.models || "",
-          modelMapping: extra.modelMapping || "",
-          mergePolicy: extra.mergePolicy || "merge",
-          authMode: extra.authMode || "sessionid_only",
-          targetUrl: extra.targetUrl || "",
-          enableProbe: extra.enableProbe !== undefined ? !!extra.enableProbe : true,
-          browserProfileId: extra.browserProfileId || "",
-          browserUserDataDir: extra.browserUserDataDir || "",
-          browserExecutablePath: extra.browserExecutablePath || "",
-          browserType: extra.browserType || "chromium",
-          browserFingerprint: extra.browserFingerprint || undefined,
-          browserFingerprintSeed: extra.browserFingerprintSeed || "",
-          browserCookies: normalizeBrowserCookies(extra.browserCookies),
-          browserStorageState: normalizeBrowserStorageState(extra.browserStorageState),
-          lastBrowserOpenAt: extra.lastBrowserOpenAt || 0,
-          lastSyncAt: extra.lastSyncAt || 0,
-          lastProbeAt: extra.lastProbeAt || 0,
-          lastProbeResult: extra.lastProbeResult || null,
-          lastProbeError: extra.lastProbeError || "",
-          lastLoginDetectedAt: extra.lastLoginDetectedAt || 0,
-          sessionIdSource: extra.sessionIdSource || "",
-          deviceId: String(extra.deviceId || "").trim() || `7${util.generateRandomString({length: 18, charset: "numeric"})}`,
-          webId: String(extra.webId || "").trim() || `7${util.generateRandomString({length: 18, charset: "numeric"})}`,
-          userId: String(extra.userId || "").trim() || util.uuid(false),
-          limitChat: limits.chat !== undefined ? limits.chat : -1,
-          limitImage: limits.image !== undefined ? limits.image : 60,
-          limitVideo: limits.video !== undefined ? limits.video : 0,
-          limitMusic: limits.music !== undefined ? limits.music : 0,
-          usageChat: 0,
-          usageImage: 0,
-          usageVideo: 0,
-          usageMusic: 0,
-          totalUsage: 0,
-          totalPromptTokens: 0,
-          totalCompletionTokens: 0,
-          skipHealthCheck: !!extra.skipHealthCheck,
-          status: AccountStatus.IDLE,
-          lastUsed: 0,
-          cooldownUntil: 0,
-          cooldownReason: ""
-        };
+      const t = tokens[i];
+      const accountId = util.uuid();
+      const newAccount: Account = {
+        id: accountId,
+        token: t || accountId,
+        name: channelName,
+        remark: tokens.length > 1 ? `Key ${i + 1}` : (extra.remark || ''),
+        sourceBrowserAccountId: extra.sourceBrowserAccountId || "",
+        enabled: extra.enabled !== undefined ? !!extra.enabled : true,
+        type: extra.type || "doubao",
+        weight: extra.weight || 1,
+        baseUrl: extra.baseUrl || "",
+        apiKey: extra.apiKey || "",
+        capability: extra.capability || undefined,
+        modelName: extra.modelName || "",
+        models: extra.models || "",
+        modelMapping: extra.modelMapping || "",
+        mergePolicy: extra.mergePolicy || "merge",
+        authMode: extra.authMode || "sessionid_only",
+        targetUrl: extra.targetUrl || "",
+        enableProbe: extra.enableProbe !== undefined ? !!extra.enableProbe : true,
+        browserProfileId: extra.browserProfileId || "",
+        browserUserDataDir: extra.browserUserDataDir || "",
+        browserExecutablePath: extra.browserExecutablePath || "",
+        browserType: extra.browserType || "chromium",
+        browserFingerprint: extra.browserFingerprint || undefined,
+        browserFingerprintSeed: extra.browserFingerprintSeed || "",
+        browserCookies: normalizeBrowserCookies(extra.browserCookies),
+        browserStorageState: normalizeBrowserStorageState(extra.browserStorageState),
+        lastBrowserOpenAt: extra.lastBrowserOpenAt || 0,
+        lastSyncAt: extra.lastSyncAt || 0,
+        lastProbeAt: extra.lastProbeAt || 0,
+        lastProbeResult: extra.lastProbeResult || null,
+        lastProbeError: extra.lastProbeError || "",
+        lastLoginDetectedAt: extra.lastLoginDetectedAt || 0,
+        sessionIdSource: extra.sessionIdSource || "",
+        deviceId: String(extra.deviceId || "").trim() || `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
+        webId: String(extra.webId || "").trim() || `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
+        userId: String(extra.userId || "").trim() || util.uuid(false),
+        limitChat: limits.chat !== undefined ? limits.chat : -1,
+        limitImage: limits.image !== undefined ? limits.image : 60,
+        limitVideo: limits.video !== undefined ? limits.video : 0,
+        limitMusic: limits.music !== undefined ? limits.music : 0,
+        usageChat: 0,
+        usageImage: 0,
+        usageVideo: 0,
+        usageMusic: 0,
+        totalUsage: 0,
+        totalPromptTokens: 0,
+        totalCompletionTokens: 0,
+        skipHealthCheck: !!extra.skipHealthCheck,
+        status: AccountStatus.IDLE,
+        lastUsed: 0,
+        cooldownUntil: 0,
+        cooldownReason: ""
+      };
 
-        this.accounts.push(newAccount);
-        createdAccounts.push(newAccount);
-        
-        // 同步模型
-        if (extra.models) {
-            await this.syncModels(extra.models, newAccount.name, extra.mergePolicy);
-        }
+      this.accounts.push(newAccount);
+      createdAccounts.push(newAccount);
+
+      // 同步模型
+      if (extra.models) {
+        await this.syncModels(extra.models, newAccount.name, extra.mergePolicy);
+      }
     }
 
     await this.saveAccounts();
@@ -1261,7 +1261,7 @@ class AccountManager extends EventEmitter {
       if (updates.browserStorageState !== undefined) {
         updates.browserStorageState = normalizeBrowserStorageState(updates.browserStorageState);
       }
-      
+
       const { mergePolicy, ...rest } = updates;
       const targetChannelName = this.accounts[index].name;
       const isManagedAccount = this.isBrowserManagedAccount(this.accounts[index]);
@@ -1325,41 +1325,41 @@ class AccountManager extends EventEmitter {
    * 按名称一键启用/禁用整个渠道（包含多个 Key）
    */
   public async toggleChannel(name: string, enabled: boolean) {
-      let updatedCount = 0;
-      let wasEnabledCount = 0;
-      
-      this.accounts = this.accounts.map(a => {
-          if (a.name === name) {
-              if (a.enabled) wasEnabledCount++;
-              updatedCount++;
-              return { ...a, enabled };
-          }
-          return a;
-      });
+    let updatedCount = 0;
+    let wasEnabledCount = 0;
 
-      if (updatedCount > 0) {
-          if (wasEnabledCount === 0 && enabled) {
-              this.processQueue(); // 有节点重新启用，唤醒队列
-          }
-          await this.saveAccounts();
+    this.accounts = this.accounts.map(a => {
+      if (a.name === name) {
+        if (a.enabled) wasEnabledCount++;
+        updatedCount++;
+        return { ...a, enabled };
       }
-      return updatedCount;
+      return a;
+    });
+
+    if (updatedCount > 0) {
+      if (wasEnabledCount === 0 && enabled) {
+        this.processQueue(); // 有节点重新启用，唤醒队列
+      }
+      await this.saveAccounts();
+    }
+    return updatedCount;
   }
 
   /**
    * 按名称一键删除整个渠道（包含多个 Key）
    */
   public async deleteChannel(name: string) {
-      const originalLength = this.accounts.length;
-      this.accounts = this.accounts.filter((a) => a.name !== name);
-      const deletedCount = originalLength - this.accounts.length;
-      
-      if (deletedCount > 0) {
-          await this.saveAccounts();
-          // 同时从模型管理中移除该提供者
-          await ModelManager.removeProviderFromAllModels(name);
-      }
-      return deletedCount;
+    const originalLength = this.accounts.length;
+    this.accounts = this.accounts.filter((a) => a.name !== name);
+    const deletedCount = originalLength - this.accounts.length;
+
+    if (deletedCount > 0) {
+      await this.saveAccounts();
+      // 同时从模型管理中移除该提供者
+      await ModelManager.removeProviderFromAllModels(name);
+    }
+    return deletedCount;
   }
 
   /**
@@ -1415,7 +1415,7 @@ class AccountManager extends EventEmitter {
     } else if (type === 'music') {
       account.usageMusic += 1;
     }
-    
+
     account.totalUsage += 1;
     account.totalPromptTokens += promptTokens;
     account.totalCompletionTokens += completionTokens;
@@ -1442,22 +1442,22 @@ class AccountManager extends EventEmitter {
 
     // 1. 优先检查账号级别的映射
     if (account && account.modelMapping) {
-        try {
-            const mapping = JSON.parse(account.modelMapping);
-            if (mapping[modelId]) return mapping[modelId];
-        } catch (e) {
-            const pairs = account.modelMapping.split(/[,，]/);
-            for (const p of pairs) {
-                const [k, v] = p.split(/[:=]/).map(s => s.trim());
-                if (k === modelId && v) return v;
-            }
+      try {
+        const mapping = JSON.parse(account.modelMapping);
+        if (mapping[modelId]) return mapping[modelId];
+      } catch (e) {
+        const pairs = account.modelMapping.split(/[,，]/);
+        for (const p of pairs) {
+          const [k, v] = p.split(/[:=]/).map(s => s.trim());
+          if (k === modelId && v) return v;
         }
+      }
     }
 
     // 2. 其次检查全局模型默认映射（即使无 accountId 也可解析全局 backendModel）
     const globalConfig = ModelManager.getModelConfig(modelId);
     if (globalConfig && globalConfig.backendModel) {
-        return globalConfig.backendModel;
+      return globalConfig.backendModel;
     }
 
     // 3. 最后如果账号配置了默认模型名称且请求符合类型
@@ -1472,15 +1472,15 @@ class AccountManager extends EventEmitter {
   public async checkAllAccountsHealth() {
     logger.info("[AccountManager] 开始执行账号健康检查...");
     for (const account of this.accounts) {
-       if (!account.enabled || account.skipHealthCheck || this.isBrowserManagedAccount(account)) continue;
-       const isHealthy = await this.checkAccountHealth(account);
-       account.lastHealthCheck = Date.now();
-       account.healthStatus = isHealthy ? "healthy" : "unhealthy";
-       if (!isHealthy) {
-          logger.error("[AccountManager] 账号健康检查失败 [" + account.name + "] (" + account.type + ")");
-          // 如果是豆包账号 session 失效，可以考虑自动禁用或仅标记
-          // account.enabled = false; 
-       }
+      if (!account.enabled || account.skipHealthCheck || this.isBrowserManagedAccount(account)) continue;
+      const isHealthy = await this.checkAccountHealth(account);
+      account.lastHealthCheck = Date.now();
+      account.healthStatus = isHealthy ? "healthy" : "unhealthy";
+      if (!isHealthy) {
+        logger.error("[AccountManager] 账号健康检查失败 [" + account.name + "] (" + account.type + ")");
+        // 如果是豆包账号 session 失效，可以考虑自动禁用或仅标记
+        // account.enabled = false; 
+      }
     }
     await this.saveAccounts();
   }
@@ -1503,7 +1503,7 @@ class AccountManager extends EventEmitter {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
           },
           timeout: 10000,
-          validateStatus: () => true 
+          validateStatus: () => true
         });
         const healthy = res.status === 200;
         if (!healthy) account.healthError = `HTTP ${res.status}: ${JSON.stringify(res.data)}`;
@@ -1516,7 +1516,7 @@ class AccountManager extends EventEmitter {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
           },
           timeout: 10000,
-          validateStatus: () => true 
+          validateStatus: () => true
         });
         // 豆包接口非 200 或 code 异常通常意味着 session 已过期
         const healthy = res.status === 200 && (!res.data || res.data.code !== 401);
@@ -1552,16 +1552,16 @@ class AccountManager extends EventEmitter {
     // 如果该渠道下没有其他账号了，则从模型管理中移除该提供者
     const hasRemaining = this.accounts.some(a => a.name === channelName);
     if (!hasRemaining) {
-        await ModelManager.removeProviderFromAllModels(channelName);
+      await ModelManager.removeProviderFromAllModels(channelName);
     }
   }
 
   public async resetDailyUsage() {
     this.accounts.forEach(acc => {
-        acc.usageChat = 0;
-        acc.usageImage = 0;
-        acc.usageVideo = 0;
-        acc.usageMusic = 0;
+      acc.usageChat = 0;
+      acc.usageImage = 0;
+      acc.usageVideo = 0;
+      acc.usageMusic = 0;
     });
     await this.saveAccounts();
     this.processQueue();
@@ -1576,56 +1576,56 @@ class AccountManager extends EventEmitter {
     this.browserProbeJobRunning = true;
 
     try {
-    const intervalMinutes = Math.max(1, Number(this.settings.browserProbeIntervalMinutes || 720));
-    const dueAccounts = this.getBrowserProbeAccounts().filter(account => {
-      const lastProbeAt = Number(account.lastProbeAt || 0);
-      return !lastProbeAt || Date.now() - lastProbeAt >= intervalMinutes * 60 * 1000;
-    });
+      const intervalMinutes = Math.max(1, Number(this.settings.browserProbeIntervalMinutes || 720));
+      const dueAccounts = this.getBrowserProbeAccounts().filter(account => {
+        const lastProbeAt = Number(account.lastProbeAt || 0);
+        return !lastProbeAt || Date.now() - lastProbeAt >= intervalMinutes * 60 * 1000;
+      });
 
-    if (dueAccounts.length === 0) return;
+      if (dueAccounts.length === 0) return;
 
-    const { default: BrowserProfileManager } = await import("./browser-profile-manager.ts");
-    logger.info("[AccountManager] 开始为 " + dueAccounts.length + " 个浏览器账号执行定时探活...");
+      const { default: BrowserProfileManager } = await import("./browser-profile-manager.ts");
+      logger.info("[AccountManager] 开始为 " + dueAccounts.length + " 个浏览器账号执行定时探活...");
 
-    for (const account of dueAccounts) {
-      try {
-        const warmed = await BrowserProfileManager.warmupProfile(account, this.settings, {
-          headless: this.settings.browserProbeHeadless !== false,
-          stayMs: 8000
-        });
-        const warmedAccount = await this.updateAccount(account.id, {
-          token: warmed.token || account.token,
-          webId: warmed.webId || account.webId,
-          deviceId: warmed.deviceId || account.deviceId,
-          userId: warmed.userId || account.userId,
-          browserExecutablePath: warmed.browserPath,
-          browserUserDataDir: warmed.browserUserDataDir,
-          browserCookies: warmed.browserCookies,
-          browserStorageState: warmed.browserStorageState,
-          lastBrowserOpenAt: Date.now(),
-          lastSyncAt: Date.now(),
-          sessionIdSource: warmed.token ? "browser_profile" : account.sessionIdSource
-        });
-        const probeResult = await BrowserProfileManager.probeAccountViaApi(warmedAccount || account);
-        await this.updateAccount(account.id, {
-          lastProbeAt: Date.now(),
-          lastProbeResult: probeResult,
-          lastProbeError: "",
-          lastLoginDetectedAt: probeResult?.isLoginLikely ? Date.now() : (warmedAccount || account).lastLoginDetectedAt,
-        });
-        await this.syncBrowserAccountToLinkedChannels(account.id);
-      } catch (err: any) {
-        logger.error("[AccountManager] 浏览器档案探活失败 [" + account.name + "]:", err);
-        await this.updateAccount(account.id, {
-          lastProbeAt: Date.now(),
-          lastProbeError: err?.message || String(err),
-          lastProbeResult: {
-            ok: false,
-            error: err?.message || String(err)
-          }
-        });
+      for (const account of dueAccounts) {
+        try {
+          const warmed = await BrowserProfileManager.warmupProfile(account, this.settings, {
+            headless: this.settings.browserProbeHeadless !== false,
+            stayMs: 8000
+          });
+          const warmedAccount = await this.updateAccount(account.id, {
+            token: warmed.token || account.token,
+            webId: warmed.webId || account.webId,
+            deviceId: warmed.deviceId || account.deviceId,
+            userId: warmed.userId || account.userId,
+            browserExecutablePath: warmed.browserPath,
+            browserUserDataDir: warmed.browserUserDataDir,
+            browserCookies: warmed.browserCookies,
+            browserStorageState: warmed.browserStorageState,
+            lastBrowserOpenAt: Date.now(),
+            lastSyncAt: Date.now(),
+            sessionIdSource: warmed.token ? "browser_profile" : account.sessionIdSource
+          });
+          const probeResult = await BrowserProfileManager.probeAccountViaApi(warmedAccount || account);
+          await this.updateAccount(account.id, {
+            lastProbeAt: Date.now(),
+            lastProbeResult: probeResult,
+            lastProbeError: "",
+            lastLoginDetectedAt: probeResult?.isLoginLikely ? Date.now() : (warmedAccount || account).lastLoginDetectedAt,
+          });
+          await this.syncBrowserAccountToLinkedChannels(account.id);
+        } catch (err: any) {
+          logger.error("[AccountManager] 浏览器档案探活失败 [" + account.name + "]:", err);
+          await this.updateAccount(account.id, {
+            lastProbeAt: Date.now(),
+            lastProbeError: err?.message || String(err),
+            lastProbeResult: {
+              ok: false,
+              error: err?.message || String(err)
+            }
+          });
+        }
       }
-    }
     } finally {
       this.browserProbeJobRunning = false;
     }
@@ -1668,12 +1668,18 @@ class AccountManager extends EventEmitter {
     const nextStorage = normalizeBrowserStorageState(browserAcc.browserStorageState);
     const nextFingerprint = browserAcc.browserFingerprint;
     const nextExecPath = browserAcc.browserExecutablePath || "";
+    const nextProfileId = browserAcc.browserProfileId || "";
+    const nextUserDataDir = browserAcc.browserUserDataDir || "";
+    const nextFingerprintSeed = browserAcc.browserFingerprintSeed || "";
 
     for (const target of linked) {
       const cookiesJsonChanged = JSON.stringify(normalizeBrowserCookies(target.browserCookies)) !== JSON.stringify(nextCookies);
       const storageJsonChanged = JSON.stringify(normalizeBrowserStorageState(target.browserStorageState)) !== JSON.stringify(nextStorage);
       const fingerprintChanged = !!nextFingerprint && JSON.stringify(target.browserFingerprint || null) !== JSON.stringify(nextFingerprint);
       const execPathChanged = !!nextExecPath && target.browserExecutablePath !== nextExecPath;
+      const profileIdChanged = !!nextProfileId && target.browserProfileId !== nextProfileId;
+      const userDataDirChanged = !!nextUserDataDir && target.browserUserDataDir !== nextUserDataDir;
+      const fingerprintSeedChanged = !!nextFingerprintSeed && target.browserFingerprintSeed !== nextFingerprintSeed;
 
       const changed =
         target.token !== browserAcc.token ||
@@ -1684,7 +1690,10 @@ class AccountManager extends EventEmitter {
         cookiesJsonChanged ||
         storageJsonChanged ||
         fingerprintChanged ||
-        execPathChanged;
+        execPathChanged ||
+        profileIdChanged ||
+        userDataDirChanged ||
+        fingerprintSeedChanged;
 
       if (changed) {
         target.token = browserAcc.token;
@@ -1698,6 +1707,9 @@ class AccountManager extends EventEmitter {
         }
         if (nextFingerprint) target.browserFingerprint = nextFingerprint;
         if (nextExecPath) target.browserExecutablePath = nextExecPath;
+        if (nextProfileId) target.browserProfileId = nextProfileId;
+        if (nextUserDataDir) target.browserUserDataDir = nextUserDataDir;
+        if (nextFingerprintSeed) target.browserFingerprintSeed = nextFingerprintSeed;
         target.cooldownUntil = 0;
         target.cooldownReason = "";
         updatedCount++;
@@ -1722,6 +1734,8 @@ class AccountManager extends EventEmitter {
     browserFingerprint?: BrowserFingerprintSnapshot;
     browserFingerprintSeed: string;
     browserExecutablePath: string;
+    browserProfileId: string;
+    browserUserDataDir: string;
     webId: string;
     deviceId: string;
   } {
@@ -1764,6 +1778,8 @@ class AccountManager extends EventEmitter {
       browserFingerprint: channelAcc?.browserFingerprint || linkedBrowserAcc?.browserFingerprint,
       browserFingerprintSeed: String(channelAcc?.browserFingerprintSeed || linkedBrowserAcc?.browserFingerprintSeed || ""),
       browserExecutablePath: String(channelAcc?.browserExecutablePath || linkedBrowserAcc?.browserExecutablePath || ""),
+      browserProfileId: String(channelAcc?.browserProfileId || linkedBrowserAcc?.browserProfileId || ""),
+      browserUserDataDir: String(channelAcc?.browserUserDataDir || linkedBrowserAcc?.browserUserDataDir || ""),
       webId: String(channelAcc?.webId || linkedBrowserAcc?.webId || ""),
       deviceId: String(channelAcc?.deviceId || linkedBrowserAcc?.deviceId || ""),
     };
@@ -1776,9 +1792,9 @@ class AccountManager extends EventEmitter {
   private isJimengModel(modelId?: string): boolean {
     if (!modelId) return false;
     return JimengModelManager.getEnabledModels().some((m: any) => m.id === modelId) ||
-           modelId.startsWith('jimeng-') ||
-           modelId === 'nanobanana' ||
-           modelId === 'nanobananapro';
+      modelId.startsWith('jimeng-') ||
+      modelId === 'nanobanana' ||
+      modelId === 'nanobananapro';
   }
 
   private getBrowserProbeAccounts() {
