@@ -1,6 +1,6 @@
 /**
  * @file browser-service.ts
- * @description 豆包按需非驻留浏览器请求服务，优先复用账号绑定的持久化浏览器档案（运行中走 connectOverCDP 附加且空闲不关窗，未运行走 launchPersistentContext 启动且空闲自动退出释放锁，无绑定档案时回退临时上下文）。支持三档窗口模式（offscreen 屏幕外有头 / visible 可见窗口 / headless 纯无头），保持 fingerprint-chromium 原生指纹与 UA 一致，采集 mssdk 签发的 msToken 并由 bdms SDK 自动签名 a_bogus，使用基于 Symbol 的拉取式缓冲桥回传 SSE 分片并输出结构化风控诊断日志。
+ * @description 豆包按需非驻留浏览器请求服务，优先复用账号绑定的持久化浏览器档案（运行中走 connectOverCDP 附加且空闲不关窗，未运行走 launchPersistentContext 启动且空闲自动退出释放锁，无绑定档案时回退临时上下文）。支持三档窗口模式（offscreen 屏幕外有头 / visible 可见窗口 / headless 纯无头），保持 fingerprint-chromium 原生指纹与 UA 一致，保留真实 device_id 并剥离 URL 中的旧 msToken/a_bogus 以交由 ByteDance bdms fetch hook 自动从 Cookie 注入与签名，使用基于 Symbol 的拉取式缓冲桥回传 SSE 分片并输出结构化风控诊断日志。
  */
 
 import crypto from "crypto";
@@ -409,14 +409,19 @@ class DoubaoBrowserService {
                 logger.info(`[DoubaoBrowserService] 账号 [${key}] 复用已打开的豆包页面 (${modeLabel})`);
             }
 
-            const maxWaitMs = alreadyOnDoubao ? 5_000 : 18_000;
+            const maxWaitMs = alreadyOnDoubao ? 5_000 : 12_000;
             const startWait = Date.now();
             while (Date.now() - startWait < maxWaitMs) {
-                const hasBdms = await page
+                const ready = await page
                     .evaluate(() => typeof (window as any).bdms !== "undefined")
                     .catch(() => false);
-                if (hasBdms && (session.msToken || alreadyOnDoubao)) {
-                    break;
+                if (ready) {
+                    const hasCookie = await page
+                        .evaluate(() => document.cookie.includes("msToken=") || document.cookie.includes("s_v_web_id="))
+                        .catch(() => false);
+                    if (alreadyOnDoubao || hasCookie || session.msToken) {
+                        break;
+                    }
                 }
                 await page.waitForTimeout(250);
             }
@@ -696,24 +701,18 @@ class DoubaoBrowserService {
     ): Promise<BrowserResponse> {
         const session = await this.getOrCreateSession(context);
         let finalUrl = url;
-        let msTokenLen = 0;
         const hasStoredCookies = (context.browserCookies || []).length > 0;
         try {
             const urlObj = new URL(url);
-            const existingMs = urlObj.searchParams.get("msToken");
-            if (!existingMs && session.msToken) {
-                urlObj.searchParams.set("msToken", session.msToken);
-                msTokenLen = session.msToken.length;
-            } else if (existingMs) {
-                msTokenLen = existingMs.length;
-            }
+            // 剥离旧/预填的 msToken 与 a_bogus，交由页面 bdms fetch hook 自动从 Cookie 读取最新 msToken 并签名匹配的 a_bogus
+            urlObj.searchParams.delete("msToken");
+            urlObj.searchParams.delete("a_bogus");
             if (session.pageFp) {
                 urlObj.searchParams.set("fp", session.pageFp);
             }
             if (session.pageWebId && (!hasStoredCookies || session.mode !== "ephemeral")) {
                 urlObj.searchParams.set("web_id", session.pageWebId);
                 urlObj.searchParams.set("tea_uuid", session.pageWebId);
-                urlObj.searchParams.set("device_id", session.pageWebId);
             }
             finalUrl = urlObj.toString();
         } catch {
@@ -740,8 +739,7 @@ class DoubaoBrowserService {
         })();
 
         logger.info(
-            `[DoubaoBrowserService] 发起浏览器请求 ${upperMethod} ${pathname} (mode=${modeLabel}, msToken=${msTokenLen > 0 ? `len(${msTokenLen})` : "none"
-            })`
+            `[DoubaoBrowserService] 发起浏览器请求 ${upperMethod} ${pathname} (mode=${modeLabel}, msToken=auto(bdms))`
         );
 
         if (options.responseType === "stream") {
@@ -1089,6 +1087,15 @@ class DoubaoBrowserService {
             headers: meta.headers,
             data: stream,
         };
+    }
+
+    public hasActiveSession(key?: string): boolean {
+        if (!key) return false;
+        const session = this.sessions.get(key);
+        if (!session) return false;
+        if (session.page.isClosed()) return false;
+        if (session.mode === "cdp" && !session.cdpBrowser?.isConnected()) return false;
+        return true;
     }
 
     public async cleanupIdleSessions(): Promise<void> {

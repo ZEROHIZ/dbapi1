@@ -46,7 +46,7 @@
                     <tr class="border-b border-slate-200/50 dark:border-slate-800/50">
                         <th class="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-wider">渠道</th>
                         <th class="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-wider">类型 / 状态</th>
-                        <th class="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-wider">权重 / 限制</th>
+                        <th class="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-wider">权重 / 今日消耗</th>
                         <th class="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-wider text-right">操作</th>
                     </tr>
                 </thead>
@@ -74,7 +74,11 @@
                                         {{ getStatusCn(acc.status) }}
                                     </span>
                                 </div>
-                                <div v-if="acc.healthStatus === 'unhealthy'" class="text-[10px] text-danger flex items-center gap-1">
+                                <div v-if="acc.needsCaptcha" class="text-[10px] text-rose-500 flex items-center gap-1" :title="acc.captchaReason || '触发 710022004 风控验证'">
+                                    <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-3 h-3"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
+                                    需人机验证，已暂停调度
+                                </div>
+                                <div v-else-if="acc.healthStatus === 'unhealthy'" class="text-[10px] text-danger flex items-center gap-1">
                                     <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-3 h-3"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
                                     {{ acc.healthError || '异常' }}
                                 </div>
@@ -86,18 +90,28 @@
                         </td>
                         <td class="px-6 py-4">
                             <div class="flex flex-col gap-1 text-[10px]">
-                                <div class="flex justify-between w-32 border-b border-dashed border-slate-200 dark:border-slate-800 pb-1">
+                                <div class="flex justify-between w-40 border-b border-dashed border-slate-200 dark:border-slate-800 pb-1">
                                     <span class="text-slate-400">权重</span>
                                     <span class="font-bold">{{ acc.weight || 1 }}</span>
                                 </div>
-                                <div class="flex justify-between w-32 mt-1">
-                                    <span class="text-slate-400">消耗 (图/视/音/聊)</span>
-                                    <span class="font-bold text-primary">{{ acc.usageImage }}/{{ acc.limitImage }}, {{ acc.usageVideo }}/{{ acc.limitVideo }}, {{ acc.usageMusic || 0 }}/{{ acc.limitMusic || 0 }}, {{ acc.usageChat }}</span>
+                                <div class="flex flex-wrap gap-x-2 gap-y-0.5 w-40 mt-1 text-slate-600 dark:text-slate-300">
+                                    <span>图 <b class="text-primary">{{ acc.usageImage || 0 }}</b><span v-if="acc.exhaustedToday && acc.exhaustedToday.image" class="text-rose-500 font-bold">(已满)</span></span>
+                                    <span>视 <b class="text-primary">{{ acc.usageVideo || 0 }}</b><span v-if="acc.exhaustedToday && acc.exhaustedToday.video" class="text-rose-500 font-bold">(已满)</span></span>
+                                    <span>音 <b class="text-primary">{{ acc.usageMusic || 0 }}</b><span v-if="acc.exhaustedToday && acc.exhaustedToday.music" class="text-rose-500 font-bold">(已满)</span></span>
+                                    <span>聊 <b class="text-primary">{{ acc.usageChat || 0 }}</b><span v-if="acc.exhaustedToday && acc.exhaustedToday.chat" class="text-rose-500 font-bold">(已满)</span></span>
                                 </div>
                             </div>
                         </td>
                         <td class="px-6 py-4 text-right">
                             <div class="flex items-center justify-end gap-2 relative z-[100]">
+                                <template v-if="acc.needsCaptcha">
+                                    <button v-if="acc.sourceBrowserAccountId" @click="openAccountVerifyBrowser(acc)" class="px-2.5 h-8 rounded-lg bg-amber-500/10 text-amber-600 hover:bg-amber-500/20 text-[11px] font-bold transition-all whitespace-nowrap">
+                                        去验证
+                                    </button>
+                                    <button @click="resetAccountCaptcha(acc)" class="px-2.5 h-8 rounded-lg bg-emerald-500/10 text-emerald-600 hover:bg-emerald-500/20 text-[11px] font-bold transition-all whitespace-nowrap">
+                                        解除风控
+                                    </button>
+                                </template>
                                 <button @click="editAccount(acc)" class="w-9 h-9 flex items-center justify-center rounded-lg hover:bg-primary/10 text-slate-500 hover:text-primary transition-all">
                                     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
                                 </button>
@@ -172,17 +186,8 @@
                 <input v-model.number="newAcc.weight" type="number" placeholder="1" class="input-field">
             </div>
             
-            <div class="col-span-1 space-y-1.5">
-                <label class="text-xs font-bold text-slate-400 uppercase tracking-wider">图片每日限制</label>
-                <input v-model.number="newAcc.limitImage" type="number" placeholder="60" class="input-field">
-            </div>
-            <div class="col-span-1 space-y-1.5">
-                <label class="text-xs font-bold text-slate-400 uppercase tracking-wider">视频每日限制</label>
-                <input v-model.number="newAcc.limitVideo" type="number" placeholder="0" class="input-field">
-            </div>
-            <div class="col-span-1 space-y-1.5">
-                <label class="text-xs font-bold text-slate-400 uppercase tracking-wider">音乐每日限制</label>
-                <input v-model.number="newAcc.limitMusic" type="number" placeholder="0" class="input-field">
+            <div class="col-span-2 rounded-xl border border-slate-200/70 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/50 px-4 py-3 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                今日额度策略：不预设固定次数上限，仅在账号触发上游「生成次数已达上限」时自动停止当日该类型调度，次日零点自动恢复（也可点列表重置按钮手动恢复）。
             </div>
             <div class="col-span-full space-y-1.5">
                 <label class="text-xs font-bold text-slate-400 uppercase tracking-wider">渠道类型</label>

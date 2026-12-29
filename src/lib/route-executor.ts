@@ -10,7 +10,7 @@ import environment from "@/lib/environment.ts";
 import APIException from "@/lib/exceptions/APIException.ts";
 import logger from "@/lib/logger.ts";
 import requestLogger from "@/lib/request-logger.ts";
-import { computeRateLimitBackoffMs, isRateLimitError } from "@/lib/scheduler.ts";
+import { computeRateLimitBackoffMs, isCaptchaRiskError, isRateLimitError } from "@/lib/scheduler.ts";
 import FailureBody from "@/lib/response/FailureBody.ts";
 import Response from "@/lib/response/Response.ts";
 
@@ -118,10 +118,10 @@ export function attachStreamLifecycle(opts: StreamLifecycleOptions) {
                     responseData: opts.getResponseData
                         ? opts.getResponseData(status)
                         : status === "completed"
-                        ? "[流式响应]"
-                        : "[流式生成异常]",
+                            ? "[流式响应]"
+                            : "[流式生成异常]",
                 })
-                .catch(() => {});
+                .catch(() => { });
         }
 
         if (!released && opts.tokenToRelease) {
@@ -137,14 +137,11 @@ export function attachStreamLifecycle(opts: StreamLifecycleOptions) {
 
 function markAccountTypeLimitReached(account: any, requestType: RequestType) {
     if (!account) return;
-    if (requestType === "chat") {
-        account.usageChat = account.limitChat > 0 ? account.limitChat : 99999;
-    } else if (requestType === "image") {
-        account.usageImage = account.limitImage > 0 ? account.limitImage : 99999;
-    } else if (requestType === "video") {
-        account.usageVideo = account.limitVideo > 0 ? account.limitVideo : 99999;
-    } else if (requestType === "music") {
-        account.usageMusic = account.limitMusic > 0 ? account.limitMusic : 99999;
+    if (requestType === "chat" || requestType === "image" || requestType === "video" || requestType === "music") {
+        account.exhaustedToday = {
+            ...(account.exhaustedToday || {}),
+            [requestType]: true,
+        };
     }
 }
 
@@ -233,12 +230,22 @@ export async function executeWithAccountRetry(opts: ExecuteWithRetryOptions): Pr
             }
             releaseAccount();
 
-            const rateLimited = isRateLimitError(err);
-            if (rateLimited) {
+            const captchaRequired = isCaptchaRiskError(err);
+            const rateLimited = captchaRequired || isRateLimitError(err);
+            if (captchaRequired) {
+                policyAction = "retry";
+                const targetAccount = opts.isPooled ? currentAccount : opts.matchedAccount;
+                if (targetAccount?.id) {
+                    if (opts.isPooled) {
+                        excludeAccountIds.add(targetAccount.id);
+                    }
+                    await AccountManager.markAccountNeedsCaptcha(targetAccount.id, err?.message || "710022004-rate limited");
+                }
+            } else if (rateLimited) {
                 policyAction = "retry";
                 if (opts.isPooled && currentAccount?.id) {
                     excludeAccountIds.add(currentAccount.id);
-                    await AccountManager.markAccountRateLimited(currentAccount.id, 90_000, err?.message || "710022004-rate limited");
+                    await AccountManager.markAccountRateLimited(currentAccount.id, 90_000, err?.message || "rate limited");
                 }
             }
 
@@ -256,9 +263,13 @@ export async function executeWithAccountRetry(opts: ExecuteWithRetryOptions): Pr
                     if (opts.isPooled && targetAccount.id) {
                         excludeAccountIds.add(targetAccount.id);
                     }
-                    markAccountTypeLimitReached(targetAccount, opts.requestType);
-                    await AccountManager.saveAccounts();
-                    logger.warn(`[API] 账号 [${targetAccount.name}] 达到 ${opts.requestType} 生成次数上限，已更新用量并保存`);
+                    if (targetAccount.id) {
+                        await AccountManager.markAccountTypeExhaustedToday(targetAccount.id, opts.requestType);
+                    } else {
+                        markAccountTypeLimitReached(targetAccount, opts.requestType);
+                        await AccountManager.saveAccounts();
+                    }
+                    logger.warn(`[API] 账号 [${targetAccount.name}] 达到 ${opts.requestType} 今日生成次数上限，已停止今日该类型调度`);
                 }
             }
 
@@ -267,15 +278,19 @@ export async function executeWithAccountRetry(opts: ExecuteWithRetryOptions): Pr
                 const attemptStatusCode = rateLimited
                     ? 429
                     : typeof statusCode === "number" && statusCode >= 100 && statusCode < 600
-                    ? statusCode
-                    : 500;
+                        ? statusCode
+                        : 500;
                 const attemptErrorMsg = err?.message || opts.defaultErrorMessage;
                 const attemptTokenSummary = currentAccount
                     ? AccountManager.getAccountDisplayName(currentAccount.id)
                     : opts.isPooled
-                    ? "账号池"
-                    : "匿名 Token";
-                const retryTag = rateLimited ? `[重试 ${attempt}/${maxRetries}] [风控/限流] ` : `[重试 ${attempt}/${maxRetries}] `;
+                        ? "账号池"
+                        : "匿名 Token";
+                const retryTag = captchaRequired
+                    ? `[重试 ${attempt}/${maxRetries}] [需验证] `
+                    : rateLimited
+                        ? `[重试 ${attempt}/${maxRetries}] [风控/限流] `
+                        : `[重试 ${attempt}/${maxRetries}] `;
 
                 requestLogger
                     .addLog({
@@ -300,7 +315,7 @@ export async function executeWithAccountRetry(opts: ExecuteWithRetryOptions): Pr
                             stack: err?.stack,
                         },
                     })
-                    .catch(() => {});
+                    .catch(() => { });
 
                 if (rateLimited) {
                     const backoffMs = computeRateLimitBackoffMs(attempt);
@@ -321,8 +336,8 @@ export async function executeWithAccountRetry(opts: ExecuteWithRetryOptions): Pr
     const tokenSummary = targetAcc
         ? AccountManager.getAccountDisplayName(targetAcc.id)
         : opts.isPooled
-        ? "账号池"
-        : "匿名 Token";
+            ? "账号池"
+            : "匿名 Token";
     const statusCode = lastError?.httpStatusCode || lastError?.errcode || lastError?.status || lastError?.statusCode || 500;
     const errorMsg = lastError?.message || opts.defaultErrorMessage;
 
@@ -341,7 +356,7 @@ export async function executeWithAccountRetry(opts: ExecuteWithRetryOptions): Pr
                 requestData: opts.requestData,
                 responseData: { error: errorMsg, stack: lastError?.stack },
             })
-            .catch(() => {});
+            .catch(() => { });
     }
 
     if (lastError instanceof APIException) {

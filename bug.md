@@ -2059,3 +2059,33 @@ if errorlevel 1 goto :fail
   2. 绑定档案未运行 → `chromium.launchPersistentContext(userDataDir, ...)` 使用该档案原指纹种子与 `--remote-debugging-port=0` 启动，空闲清理关闭上下文释放锁；
   3. 无绑定档案的纯 `sessionid` 账号 → 保留原有 `browser.newContext()` 临时上下文回退。
   同时在 `cdp` / `persistent` 模式下始终将出站请求 `web_id` / `tea_uuid` / `device_id` 对齐至页面真实的 `samantha_web_web_id`。
+
+---
+
+## Bug #70: 浏览器请求手动覆写 `msToken`/`device_id`、删会话走假协议污染账号、风控 90s 死循环重试及本地硬编码额度限制
+
+**日期**：2026-12-29
+
+### 问题描述
+1. 浏览器模式下仍手动向 URL 拼入旧 `msToken` 并把 `device_id` 覆写成 `pageWebId`，破坏了 `bdms` fetch hook 的实时 `msToken`/`a_bogus` 签名及 `LARK_SUITE_ACCESS_TOKEN.web_device_id` 一致性。
+2. 每次生图完成后 `removeConversation()` 强制 `skipBrowserMode: true`，携带假 `msToken`、假 `a_bogus` 和过期 `Sec-Ch-Ua` 走 Node `axios` 发请求，污染同账号风控评分。
+3. 触发 `710022004` / `shark_admin` / `verify` 后仅冷却 `90s` 并反复换号重试，导致整池账号连续撞墙进入长期验证态。
+4. 账号池依赖本地固定每日上限（如 `50/5/20`）拦截请求，不符合“仅在上游返回生成次数已达上限时才停止当日该类型调度”的实际需求。
+
+### 修复方案
+- [src/doubao/browser-service.ts](file:///d:/daima/doubao-free-api-master/src/doubao/browser-service.ts)：
+  - 浏览器 `fetch` 前剥离 URL 中的 `msToken` 与 `a_bogus`，交由页面 ByteDance `bdms` hook 自动从 Cookie 注入与签名；
+  - 移除对 `device_id` 的覆写（仅对齐 `web_id` / `tea_uuid`）；
+  - 优化 `prepareDoubaoPage()` 等待条件（检测到 `window.bdms` 且已有 cookie/msToken 即就绪，上限收敛至 12s）；新增 `hasActiveSession()`。
+- [src/doubao/client.ts](file:///d:/daima/doubao-free-api-master/src/doubao/client.ts)：
+  - `DoubaoRequestOptions` 增加 `forceBrowserMode`；
+  - `removeConversation()` 在 `browser` 模式或 `auto` 模式存在活跃浏览器会话时走浏览器 `fetch()`，不再发送假签名 Node 协议请求。
+- [src/lib/scheduler.ts](file:///d:/daima/doubao-free-api-master/src/lib/scheduler.ts) 与 [src/lib/route-executor.ts](file:///d:/daima/doubao-free-api-master/src/lib/route-executor.ts)：
+  - 新增 `isCaptchaRiskError()` 精准识别 `710022004` / `shark_admin` / `verify`；
+  - 命中人机验证错误时标记账号 `needsCaptcha = true` 暂停调度（重试日志标注 `[需验证]`）；命中上游生成上限时写入当日 `exhaustedToday[type] = true`。
+- [src/lib/account-manager.ts](file:///d:/daima/doubao-free-api-master/src/lib/account-manager.ts)、[src/api/routes/admin.ts](file:///d:/daima/doubao-free-api-master/src/api/routes/admin.ts)、[public/js/admin.js](file:///d:/daima/doubao-free-api-master/public/js/admin.js)、[public/templates/accounts.html](file:///d:/daima/doubao-free-api-master/public/templates/accounts.html)、[public/admin.html](file:///d:/daima/doubao-free-api-master/public/admin.html)：
+  - 新增 `AccountStatus.CAPTCHA`（`需验证`）、`markAccountNeedsCaptcha()`、`resetAccountCaptcha()`、`markAccountTypeExhaustedToday()` 及 `POST /admin/accounts/:id/reset-captcha`；
+  - 浏览器账号同步最新登录态至关联渠道时自动解除 `needsCaptcha`；
+  - 后台渠道列表增加「去验证」「解除风控」按钮及状态统计角标；
+  - 移除本地固定次数拦截与编辑弹窗的固定上限输入框，改展示今日实际消耗及 `(已满)` 标记（次日零点或点重置自动恢复）。
+- [tests/unit/scheduler.test.ts](file:///d:/daima/doubao-free-api-master/tests/unit/scheduler.test.ts)：补充 `isCaptchaRiskError()` 单元测试。

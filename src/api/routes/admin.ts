@@ -251,11 +251,16 @@ export default {
                 const body = req.body;
                 if (!body) throw new Error("Request body is required");
                 const { token, name, limitChat, limitImage, limitVideo, limitMusic, ...extra } = body;
-                const limits = { 
-                    chat: parseInt(limitChat) || -1, 
-                    image: parseInt(limitImage) || 60, 
-                    video: parseInt(limitVideo) || 0,
-                    music: parseInt(limitMusic) || 0
+                const parseLimit = (v: any) => {
+                    if (v === undefined || v === null || v === "") return -1;
+                    const n = parseInt(String(v), 10);
+                    return Number.isFinite(n) ? n : -1;
+                };
+                const limits = {
+                    chat: parseLimit(limitChat),
+                    image: parseLimit(limitImage),
+                    video: parseLimit(limitVideo),
+                    music: parseLimit(limitMusic)
                 };
                 // 将 token 传入 addAccount，如果 type 为 openai，token 可能是空，由 extra 中的 apiKey 补充
                 const newAccount = await AccountManager.addAccount(token || "", name, limits, extra);
@@ -277,6 +282,14 @@ export default {
             const { id } = req.params;
             const updates = req.body;
             const updated = await AccountManager.updateAccount(id, updates);
+            return new SuccessfulBody(updated);
+        }),
+        '/admin/accounts/:id/reset-captcha': withAuth(async (req: any) => {
+            const { id } = req.params;
+            const updated = await AccountManager.resetAccountCaptcha(id);
+            if (!updated) {
+                return new Response({ code: 404, msg: "账号不存在" }, { statusCode: 404 });
+            }
             return new SuccessfulBody(updated);
         }),
         '/admin/browser-accounts/:id': withAuth(async (req: any) => {
@@ -356,7 +369,7 @@ export default {
                     sessionIdSource: warmed.token ? "browser_profile" : account.sessionIdSource
                 });
                 const shouldProbeApi = account.enableProbe !== false;
-                const probeResult = shouldProbeApi 
+                const probeResult = shouldProbeApi
                     ? await BrowserProfileManager.probeAccountViaApi(warmedAccount || account)
                     : {
                         ok: true,
@@ -413,7 +426,7 @@ export default {
         '/admin/models': withAuth(async (req: any) => {
             const model = req.body;
             const { oldId } = req.query;
-            
+
             if (!model || !model.id) {
                 return new Response({ code: 400, msg: "Model ID is required" }, { statusCode: 400 });
             }
@@ -430,7 +443,7 @@ export default {
         '/admin/jimeng-models': withAuth(async (req: any) => {
             const model = req.body;
             const { oldId } = req.query;
-            
+
             if (!model || !model.id) {
                 return new Response({ code: 400, msg: "Model ID is required" }, { statusCode: 400 });
             }

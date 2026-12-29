@@ -1,6 +1,6 @@
 /**
  * @file client.ts
- * @description 豆包上游 HTTP 公共客户端，统一管理请求指纹、完整浏览器 Cookie 合并、三档请求模式（protocol / browser / auto）及风控命中自动切换浏览器上下文重试。
+ * @description 豆包上游 HTTP 公共客户端，统一管理请求指纹、完整浏览器 Cookie 合并、三档请求模式（protocol / browser / auto）、forceBrowserMode 路由（含浏览器模式下会话删除走原生 fetch）及风控命中自动切换浏览器上下文重试。
  */
 
 import crypto from "crypto";
@@ -75,6 +75,7 @@ export interface AccountContext {
 
 export type DoubaoRequestOptions = AxiosRequestConfig & {
     skipBrowserMode?: boolean;
+    forceBrowserMode?: boolean;
 };
 
 function extractCookieValue(cookies: BrowserCookieSnapshot[] | undefined, name: string): string {
@@ -235,7 +236,7 @@ export async function doubaoRequest(
         "X-Flow-Trace": `04-${util.uuid()}-${util.uuid().substring(0, 16)}-01`,
         ...(options.headers || {}),
     };
-    const { skipBrowserMode, ...axiosOptions } = options;
+    const { skipBrowserMode, forceBrowserMode, ...axiosOptions } = options;
     const requestConfig: AxiosRequestConfig = {
         method,
         url: baseUrl,
@@ -262,7 +263,7 @@ export async function doubaoRequest(
         requestConfig.data
     );
 
-    if (!skipBrowserMode && mode === "browser") {
+    if ((!skipBrowserMode && mode === "browser") || (!skipBrowserMode && forceBrowserMode)) {
         const browserRes = await doubaoBrowserService.request(method, fullUrl, context, {
             headers: mergedHeaders,
             data: options.data,
@@ -343,27 +344,50 @@ export async function removeConversation(convId: string, context: AccountContext
         return;
     }
     try {
-        await doubaoRequest(
-            "POST",
-            "/samantha/thread/delete",
-            context,
-            {
-                data: {
-                    conversation_id: convId,
+        const mode = normalizeDoubaoRequestMode(AccountManager.getSettings().doubaoRequestMode);
+        const sessionKey = context.accountId || context.token;
+        const useBrowser = mode === "browser" || (mode === "auto" && doubaoBrowserService.hasActiveSession(sessionKey));
+
+        if (useBrowser) {
+            await doubaoRequest(
+                "POST",
+                "/samantha/thread/delete",
+                context,
+                {
+                    data: {
+                        conversation_id: convId,
+                    },
+                    headers: {
+                        Referer: `https://www.doubao.com/chat/${convId}`,
+                        "agw-js-conv": "str",
+                    },
+                    forceBrowserMode: true,
                 },
-                params: {
-                    msToken: generateFakeMsToken(),
-                    a_bogus: generateFakeABogus(),
+                logTag
+            );
+        } else {
+            await doubaoRequest(
+                "POST",
+                "/samantha/thread/delete",
+                context,
+                {
+                    data: {
+                        conversation_id: convId,
+                    },
+                    params: {
+                        msToken: generateFakeMsToken(),
+                        a_bogus: generateFakeABogus(),
+                    },
+                    headers: {
+                        Referer: `https://www.doubao.com/chat/${convId}`,
+                        "Agw-js-conv": "str",
+                        "Sec-Ch-Ua": '"Not;A=Brand";v="99", "Google Chrome";v="139", "Chromium";v="139"',
+                    },
+                    skipBrowserMode: true,
                 },
-                headers: {
-                    Referer: `https://www.doubao.com/chat/${convId}`,
-                    "Agw-js-conv": "str",
-                    "Sec-Ch-Ua": '"Not;A=Brand";v="99", "Google Chrome";v="139", "Chromium";v="139"',
-                },
-                skipBrowserMode: true,
-            },
-            logTag
-        );
+                logTag
+            );
+        }
         logger.success(`[${logTag}] 会话 ${convId} 删除成功`);
     } catch (err) {
         logger.error(`[${logTag}] 删除会话 ${convId} 失败:`, err);

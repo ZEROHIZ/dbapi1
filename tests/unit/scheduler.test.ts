@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import {
     computeRateLimitBackoffMs,
     diffModelLists,
+    isCaptchaRiskError,
     isRateLimitError,
     parseModelList,
     selectAccountLruWeighted,
@@ -61,6 +62,16 @@ test("isRateLimitError 与 computeRateLimitBackoffMs 正确识别 710022004 与 
     assert.equal(computeRateLimitBackoffMs(2), 3000);
     assert.equal(computeRateLimitBackoffMs(3), 5000);
     assert.equal(computeRateLimitBackoffMs(5), 5000);
+});
+
+test("isCaptchaRiskError 准确识别 710022004/shark_admin/verify 并排除普通 429 与常规错误", () => {
+    assert.equal(isCaptchaRiskError(new Error("[请求doubao失败]: 710022004-rate limited")), true);
+    assert.equal(isCaptchaRiskError(new Error('from=shark_admin subtype=semantic_reasoning')), true);
+    assert.equal(isCaptchaRiskError(new Error('verify_scene=doubao_message_web')), true);
+    assert.equal(isCaptchaRiskError(new Error('{"type":"verify"}')), true);
+    assert.equal(isCaptchaRiskError(new Error('{\"type\":\"verify\"}')), true);
+    assert.equal(isCaptchaRiskError({ statusCode: 429, message: "Too Many Requests" }), false);
+    assert.equal(isCaptchaRiskError(new Error("正常业务错误")), false);
 });
 
 test("parseModelList 与 diffModelLists 正确处理增删及全部清空场景", () => {

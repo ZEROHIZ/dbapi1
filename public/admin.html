@@ -235,6 +235,7 @@
                         <div class="flex gap-2">
                              <div class="w-8 h-4 rounded bg-success/10 text-success text-[10px] flex items-center justify-center font-bold">{{stats.statusCounts.idle}}</div>
                              <div class="w-8 h-4 rounded bg-warning/10 text-warning text-[10px] flex items-center justify-center font-bold">{{stats.statusCounts.cooldown}}</div>
+                             <div v-if="stats.statusCounts.captcha > 0" class="w-8 h-4 rounded bg-rose-500/10 text-rose-500 text-[10px] flex items-center justify-center font-bold" title="需验证">{{stats.statusCounts.captcha}}</div>
                         </div>
                     </div>
                     <div>

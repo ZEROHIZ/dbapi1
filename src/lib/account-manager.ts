@@ -31,7 +31,8 @@ const SETTINGS_FILE = path.join(DATA_DIR, "settings.json");
 export enum AccountStatus {
   IDLE = "idle",
   BUSY = "busy",
-  COOLDOWN = "cooldown"
+  COOLDOWN = "cooldown",
+  CAPTCHA = "captcha"
 }
 
 export type AccountType = "doubao" | "openai" | "jimeng" | "miaoxiang" | string;
@@ -126,6 +127,9 @@ export interface Account {
   usageVideo: number;
   usageMusic: number;
 
+  // 仅当上游返回「今日生成次数已达上限」时标记对应类型为当日已耗尽（次日零点自动清空）
+  exhaustedToday?: Partial<Record<AccountCapability, boolean>>;
+
   totalUsage: number; // 总调用次数
 
   // Token 用量统计
@@ -137,6 +141,9 @@ export interface Account {
   lastUsed?: number;
   cooldownUntil?: number;   // 状态码策略导致的长冷却
   cooldownReason?: string;
+  needsCaptcha?: boolean;   // 触发 710022004 人机风控验证，暂停调度直至验证/解除
+  captchaTriggeredAt?: number;
+  captchaReason?: string;
 
   // 健康检查
   lastHealthCheck?: number;
@@ -484,15 +491,19 @@ class AccountManager extends EventEmitter {
             models: s.models || "",
             modelMapping: s.modelMapping || "",
             mergePolicy: s.mergePolicy || "merge",
-            // 兼容旧数据：缺失新字段时使用默认值
+            // 兼容旧数据：默认不预设固定额度上限（-1），仅在上游触发上限时暂停当日调度
             limitChat: s.limitChat !== undefined ? s.limitChat : -1,
-            limitImage: s.limitImage !== undefined ? s.limitImage : 60,
-            limitVideo: s.limitVideo !== undefined ? s.limitVideo : 0,
-            limitMusic: s.limitMusic !== undefined ? s.limitMusic : 0,
+            limitImage: s.limitImage !== undefined ? s.limitImage : -1,
+            limitVideo: s.limitVideo !== undefined ? s.limitVideo : -1,
+            limitMusic: s.limitMusic !== undefined ? s.limitMusic : -1,
             usageChat: s.usageChat || 0,
             usageImage: s.usageImage || 0,
             usageVideo: s.usageVideo || 0,
             usageMusic: s.usageMusic || 0,
+            exhaustedToday: s.exhaustedToday && typeof s.exhaustedToday === "object" ? { ...s.exhaustedToday } : {},
+            needsCaptcha: Boolean(s.needsCaptcha),
+            captchaTriggeredAt: Number(s.captchaTriggeredAt || 0),
+            captchaReason: String(s.captchaReason || ""),
             totalUsage: s.totalUsage || 0
           });
         });
@@ -543,11 +554,15 @@ class AccountManager extends EventEmitter {
           sessionIdSource: a.sessionIdSource,
           limitChat: a.limitChat, limitImage: a.limitImage, limitVideo: a.limitVideo, limitMusic: a.limitMusic,
           usageChat: a.usageChat, usageImage: a.usageImage, usageVideo: a.usageVideo, usageMusic: a.usageMusic,
+          exhaustedToday: a.exhaustedToday && typeof a.exhaustedToday === "object" ? a.exhaustedToday : {},
           totalUsage: a.totalUsage,
           totalPromptTokens: a.totalPromptTokens,
           totalCompletionTokens: a.totalCompletionTokens,
           cooldownUntil: a.cooldownUntil,
-          cooldownReason: a.cooldownReason
+          cooldownReason: a.cooldownReason,
+          needsCaptcha: Boolean(a.needsCaptcha),
+          captchaTriggeredAt: a.captchaTriggeredAt || 0,
+          captchaReason: a.captchaReason || ""
         }));
 
         this.saveQueue = this.saveQueue.then(async () => {
@@ -725,22 +740,22 @@ class AccountManager extends EventEmitter {
     return true;
   }
 
-  // 计算某类服务或特定模型的总剩余额度；如果是无限则返回一个极大值
+  public isAccountTypeExhausted(account: Account, type: RequestType): boolean {
+    if (!account?.exhaustedToday) return false;
+    return Boolean((account.exhaustedToday as any)[type]);
+  }
+
+  // 计算某类服务或特定模型的可用额度；不设固定上限，仅在上游触发上限标记后排除对应账号
   public getTotalRemainingUsage(type: RequestType = 'chat', modelId?: string): number {
     const isJimeng = this.isJimengModel(modelId);
     if (isJimeng) {
       // 即梦模型的额度不受系统限制，直接返回极大值以绕过额度校验
       return 999999;
     }
-    return this.accounts
-      .filter(a => this.isAccountSupportingModel(a, type, modelId))
-      .reduce((sum, a) => {
-        if (type === 'chat') return a.limitChat === -1 ? sum + 999999 : sum + Math.max(0, a.limitChat - a.usageChat);
-        if (type === 'image') return sum + Math.max(0, a.limitImage - a.usageImage);
-        if (type === 'video') return sum + Math.max(0, a.limitVideo - a.usageVideo);
-        if (type === 'music') return sum + Math.max(0, a.limitMusic - a.usageMusic);
-        return sum;
-      }, 0);
+    const availableCount = this.accounts.filter(
+      a => this.isAccountSupportingModel(a, type, modelId) && !a.needsCaptcha && !this.isAccountTypeExhausted(a, type)
+    ).length;
+    return availableCount > 0 ? availableCount * 999999 : 0;
   }
 
   private tryGetAvailableAccount(type: RequestType, modelId?: string, excludeAccountIds?: Set<string>): Account | null {
@@ -755,17 +770,17 @@ class AccountManager extends EventEmitter {
       if (excludeAccountIds && excludeAccountIds.has(a.id)) continue;
       if (!this.isAccountSupportingModel(a, type, modelId)) continue;
 
+      // 触发 710022004 人机风控验证的账号暂停调度，等待手动验证并解除风控
+      if (a.needsCaptcha) continue;
+
+      // 仅在账号已触发上游当日上限标记时停止调度
+      if (this.isAccountTypeExhausted(a, type)) continue;
+
       // 检查状态码策略或限流导致的冷却
       if (a.cooldownUntil && a.cooldownUntil > now) continue;
 
       // 检查运行时状态（BUSY/COOLDOWN）
       if (a.status !== AccountStatus.IDLE) continue;
-
-      // 检查对应额度
-      if (type === 'chat' && a.limitChat !== -1 && a.usageChat >= a.limitChat) continue;
-      if (type === 'image' && a.usageImage >= a.limitImage) continue;
-      if (type === 'video' && a.usageVideo >= a.limitVideo) continue;
-      if (type === 'music' && a.usageMusic >= a.limitMusic) continue;
 
       availableAccounts.push(a);
     }
@@ -788,8 +803,15 @@ class AccountManager extends EventEmitter {
         );
       }
 
+      const nonCaptchaCandidates = capableAccounts.filter(a => !a.needsCaptcha);
+      if (nonCaptchaCandidates.length === 0) {
+        return reject(
+          new APIException([-429, "所有支持 [" + type + (modelId ? ":" + modelId : "") + "] 的账号均已触发人机风控验证，请先完成验证后解除风控"])
+        );
+      }
+
       if (excludeAccountIds && excludeAccountIds.size > 0) {
-        const remainingCandidates = capableAccounts.filter(a => !excludeAccountIds.has(a.id));
+        const remainingCandidates = nonCaptchaCandidates.filter(a => !excludeAccountIds.has(a.id));
         if (remainingCandidates.length === 0) {
           return reject(
             new APIException([-429, "所有支持 [" + type + (modelId ? ":" + modelId : "") + "] 的账号均已在本轮重试中失败"])
@@ -797,11 +819,11 @@ class AccountManager extends EventEmitter {
         }
       }
 
-      // 2. 检查这些支持账号的剩余额度
+      // 2. 检查这些支持账号是否全部已触发当日上游上限
       const remaining = this.getTotalRemainingUsage(type, modelId);
       if (remaining <= 0) {
         return reject(
-          new APIException([-403, "今日 [" + type + (modelId ? ":" + modelId : "") + "] 的系统额度已耗尽"])
+          new APIException([-403, "今日 [" + type + (modelId ? ":" + modelId : "") + "] 的可用账号额度均已触发上限"])
         );
       }
 
@@ -811,7 +833,7 @@ class AccountManager extends EventEmitter {
         this.lockAccount(account, type);
         resolve(account);
       } else {
-        // 4. 进入队列：只有确认有额度、只是暂时无空闲账号时才排队
+        // 4. 进入队列：只有确认有未耗尽且非待验证账号、只是暂时无空闲时才排队
         this.queue.push({ type, modelId, excludeAccountIds, resolve: (account: Account) => resolve(account), reject });
         logger.info("[AccountManager] 暂无可用账号，请求进入队列 [" + type + ":" + (modelId || "any") + "]，当前队列长度: " + this.queue.length);
       }
@@ -827,6 +849,51 @@ class AccountManager extends EventEmitter {
     if (typeof timer.unref === "function") {
       timer.unref();
     }
+  }
+
+  /**
+   * 为触发上游 710022004 人机验证的账号标记 needsCaptcha，暂停调度直至手动完成验证并解除风控
+   */
+  public async markAccountNeedsCaptcha(accountId: string, reason: string = "710022004-rate limited") {
+    const account = this.accounts.find(a => a.id === accountId);
+    if (!account) return;
+    account.needsCaptcha = true;
+    account.captchaTriggeredAt = Date.now();
+    account.captchaReason = reason;
+    logger.warn(`[AccountManager] 账号 [${account.name}${account.remark ? ` (${account.remark})` : ""}] 触发人机风控验证，已标记为「需验证」并暂停调度: ${reason}`);
+    await this.saveAccounts();
+  }
+
+  /**
+   * 解除账号的人机风控验证状态并重新加入调度池
+   */
+  public async resetAccountCaptcha(accountId: string): Promise<Account | null> {
+    const account = this.accounts.find(a => a.id === accountId);
+    if (!account) return null;
+    account.needsCaptcha = false;
+    account.captchaTriggeredAt = 0;
+    account.captchaReason = "";
+    account.cooldownUntil = 0;
+    account.cooldownReason = "";
+    logger.info(`[AccountManager] 账号 [${account.name}${account.remark ? ` (${account.remark})` : ""}] 已解除风控验证状态，重新加入调度池`);
+    await this.saveAccounts();
+    this.processQueue();
+    return account;
+  }
+
+  /**
+   * 标记账号当日指定类型已触发上游「生成次数已达上限」，当日自动停止该类型调度（次日零点自动恢复）
+   */
+  public async markAccountTypeExhaustedToday(accountId: string, type: RequestType) {
+    const account = this.accounts.find(a => a.id === accountId);
+    if (!account) return;
+    if (type !== "chat" && type !== "image" && type !== "video" && type !== "music") return;
+    account.exhaustedToday = {
+      ...(account.exhaustedToday || {}),
+      [type]: true,
+    };
+    logger.warn(`[AccountManager] 账号 [${account.name}${account.remark ? ` (${account.remark})` : ""}] 今日 [${type}] 已触发上游额度上限，已停止今日该类型调度`);
+    await this.saveAccounts();
   }
 
   /**
@@ -902,23 +969,30 @@ class AccountManager extends EventEmitter {
   }
 
   private getEffectiveAccountStatus(account: Account, now: number = Date.now()): AccountStatus {
+    if (account.status === AccountStatus.BUSY) {
+      return AccountStatus.BUSY;
+    }
+    if (account.needsCaptcha) {
+      return AccountStatus.CAPTCHA;
+    }
     if (account.status === AccountStatus.IDLE && account.cooldownUntil && account.cooldownUntil > now) {
       return AccountStatus.COOLDOWN;
     }
-    return account.status;
+    return account.status || AccountStatus.IDLE;
   }
 
   public getAccountsData() {
     const now = Date.now();
-    // 为前端补充剩余额度与真实冷却态（含 cooldownUntil 长冷却）
+    // 为前端补充剩余额度与真实状态（含 needsCaptcha / cooldownUntil）
     return this.accounts
       .filter(a => !this.isBrowserManagedAccount(a))
       .map(a => ({
         ...a,
-        remainingChat: a.limitChat === -1 ? "unlimited" : Math.max(0, a.limitChat - a.usageChat),
-        remainingImage: Math.max(0, a.limitImage - a.usageImage),
-        remainingVideo: Math.max(0, a.limitVideo - a.usageVideo),
-        remainingMusic: Math.max(0, a.limitMusic - a.usageMusic),
+        exhaustedToday: a.exhaustedToday || {},
+        remainingChat: this.isAccountTypeExhausted(a, 'chat') ? 0 : "unlimited",
+        remainingImage: this.isAccountTypeExhausted(a, 'image') ? 0 : "unlimited",
+        remainingVideo: this.isAccountTypeExhausted(a, 'video') ? 0 : "unlimited",
+        remainingMusic: this.isAccountTypeExhausted(a, 'music') ? 0 : "unlimited",
         status: this.getEffectiveAccountStatus(a, now)
       }));
   }
@@ -1067,15 +1141,16 @@ class AccountManager extends EventEmitter {
       totalBrowserAccounts: browserAccounts.length,
       enabledBrowserAccounts: browserAccounts.filter(a => a.enabled).length,
       statusCounts: {
-        idle: statsAccounts.filter(a => a.enabled && this.getEffectiveAccountStatus(a, now) === AccountStatus.IDLE).length,
+        idle: statsAccounts.filter(a => a.enabled && !a.needsCaptcha && this.getEffectiveAccountStatus(a, now) === AccountStatus.IDLE).length,
         busy: statsAccounts.filter(a => this.getEffectiveAccountStatus(a, now) === AccountStatus.BUSY).length,
         cooldown: statsAccounts.filter(a => this.getEffectiveAccountStatus(a, now) === AccountStatus.COOLDOWN).length,
+        captcha: statsAccounts.filter(a => a.enabled && this.getEffectiveAccountStatus(a, now) === AccountStatus.CAPTCHA).length,
       },
       queue: this.queue.length,
-      totalRemainingChat: statsAccounts.reduce((sum, a) => a.limitChat === -1 ? sum + 999999 : sum + Math.max(0, a.limitChat - a.usageChat), 0),
-      totalRemainingImage: statsAccounts.reduce((sum, a) => sum + Math.max(0, a.limitImage - a.usageImage), 0),
-      totalRemainingVideo: statsAccounts.reduce((sum, a) => sum + Math.max(0, a.limitVideo - a.usageVideo), 0),
-      totalRemainingMusic: statsAccounts.reduce((sum, a) => sum + Math.max(0, a.limitMusic - a.usageMusic), 0),
+      totalRemainingChat: statsAccounts.some(a => a.enabled && !a.needsCaptcha && !this.isAccountTypeExhausted(a, 'chat')) ? 999999 : 0,
+      totalRemainingImage: statsAccounts.some(a => a.enabled && !a.needsCaptcha && !this.isAccountTypeExhausted(a, 'image')) ? 999999 : 0,
+      totalRemainingVideo: statsAccounts.some(a => a.enabled && !a.needsCaptcha && !this.isAccountTypeExhausted(a, 'video')) ? 999999 : 0,
+      totalRemainingMusic: statsAccounts.some(a => a.enabled && !a.needsCaptcha && !this.isAccountTypeExhausted(a, 'music')) ? 999999 : 0,
       totalTokens: statsAccounts.reduce((sum, a) => sum + (a.totalPromptTokens || 0) + (a.totalCompletionTokens || 0), 0),
       usage: usage
     };
@@ -1186,13 +1261,14 @@ class AccountManager extends EventEmitter {
         webId: String(extra.webId || "").trim() || `7${util.generateRandomString({ length: 18, charset: "numeric" })}`,
         userId: String(extra.userId || "").trim() || util.uuid(false),
         limitChat: limits.chat !== undefined ? limits.chat : -1,
-        limitImage: limits.image !== undefined ? limits.image : 60,
-        limitVideo: limits.video !== undefined ? limits.video : 0,
-        limitMusic: limits.music !== undefined ? limits.music : 0,
+        limitImage: limits.image !== undefined ? limits.image : -1,
+        limitVideo: limits.video !== undefined ? limits.video : -1,
+        limitMusic: limits.music !== undefined ? limits.music : -1,
         usageChat: 0,
         usageImage: 0,
         usageVideo: 0,
         usageMusic: 0,
+        exhaustedToday: {},
         totalUsage: 0,
         totalPromptTokens: 0,
         totalCompletionTokens: 0,
@@ -1200,7 +1276,10 @@ class AccountManager extends EventEmitter {
         status: AccountStatus.IDLE,
         lastUsed: 0,
         cooldownUntil: 0,
-        cooldownReason: ""
+        cooldownReason: "",
+        needsCaptcha: false,
+        captchaTriggeredAt: 0,
+        captchaReason: ""
       };
 
       this.accounts.push(newAccount);
@@ -1225,9 +1304,9 @@ class AccountManager extends EventEmitter {
 
     const account = await this.addAccount("", payload.name || `浏览器档案 ${profileId}`, {
       chat: payload.limitChat !== undefined ? payload.limitChat : -1,
-      image: payload.limitImage !== undefined ? payload.limitImage : 60,
-      video: payload.limitVideo !== undefined ? payload.limitVideo : 0,
-      music: payload.limitMusic !== undefined ? payload.limitMusic : 0,
+      image: payload.limitImage !== undefined ? payload.limitImage : -1,
+      video: payload.limitVideo !== undefined ? payload.limitVideo : -1,
+      music: payload.limitMusic !== undefined ? payload.limitMusic : -1,
     }, {
       ...payload,
       type: "doubao",
@@ -1562,6 +1641,7 @@ class AccountManager extends EventEmitter {
       acc.usageImage = 0;
       acc.usageVideo = 0;
       acc.usageMusic = 0;
+      acc.exhaustedToday = {};
     });
     await this.saveAccounts();
     this.processQueue();
@@ -1687,6 +1767,7 @@ class AccountManager extends EventEmitter {
         (browserAcc.deviceId && target.deviceId !== browserAcc.deviceId) ||
         (browserAcc.userId && target.userId !== browserAcc.userId) ||
         target.sourceBrowserAccountId !== browserAcc.id ||
+        Boolean(target.needsCaptcha) ||
         cookiesJsonChanged ||
         storageJsonChanged ||
         fingerprintChanged ||
@@ -1712,6 +1793,9 @@ class AccountManager extends EventEmitter {
         if (nextFingerprintSeed) target.browserFingerprintSeed = nextFingerprintSeed;
         target.cooldownUntil = 0;
         target.cooldownReason = "";
+        target.needsCaptcha = false;
+        target.captchaTriggeredAt = 0;
+        target.captchaReason = "";
         updatedCount++;
       }
     }
