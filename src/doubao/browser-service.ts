@@ -1,6 +1,6 @@
 /**
  * @file browser-service.ts
- * @description 豆包浏览器请求服务：优先级 0 复用已在线的 Chrome 扩展 doubao-bridge（等待页面与输入框就绪稳定）；优先级 1 针对绑定持久化档案且非 headless 模式，按【打开浏览器】同款干净 spawn(chrome.exe) + --load-extension 按需拉起（零 Playwright、零 CDP、空闲自动结束进程）；支持异步等待进程彻底退出后再清理扩展连接以避免幽灵重连与 SingletonLock 撞锁，并防止空闲清理并发重入；仅纯 sessionid 无绑定档案或 headless 模式才回退原有 Playwright 路径。
+ * @description 豆包浏览器请求服务：优先级 0 复用已在线的 Chrome 扩展 doubao-bridge（等待页面与输入框就绪稳定，等待期间掉线则立即中止并回退优先级 1 重拉）；优先级 1 针对绑定持久化档案且非 headless 模式，按【打开浏览器】同款干净 spawn(chrome.exe) + --load-extension 按需拉起（零 Playwright、零 CDP、空闲自动结束进程）；支持异步等待进程彻底退出后再清理扩展连接以避免幽灵重连与 SingletonLock 撞锁，并防止空闲清理并发重入；仅纯 sessionid 无绑定档案或 headless 模式才回退原有 Playwright 路径。
  */
 
 import { spawn, execFile, ChildProcess } from "child_process";
@@ -1008,8 +1008,24 @@ class DoubaoBrowserService {
             await pendingKill;
         }
         if (doubaoExtensionBridge.hasConnectedClient(context.token)) {
-            await doubaoExtensionBridge.waitForClientReady(context.token, 20_000);
-            return await runViaExtension();
+            let connected = true;
+            try {
+                await doubaoExtensionBridge.waitForClientReady(context.token, 20_000, () =>
+                    !doubaoExtensionBridge.hasConnectedClient(context.token) ? "EXTENSION_DISCONNECTED" : null
+                );
+            } catch (err: any) {
+                if (err?.message === "EXTENSION_DISCONNECTED") {
+                    logger.warn(
+                        `[DoubaoBrowserService] 等待就绪期间扩展连接断开 [${key}]，回退至按需拉起浏览器`
+                    );
+                    connected = false;
+                } else {
+                    throw err;
+                }
+            }
+            if (connected) {
+                return await runViaExtension();
+            }
         }
 
         // 优先级 1：有绑定持久化档案且非 headless 模式时，按【打开浏览器】同款干净 spawn + --load-extension 按需拉起

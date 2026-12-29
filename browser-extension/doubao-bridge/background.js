@@ -1,6 +1,6 @@
 /**
  * @file background.js
- * @description 扩展后台 Service Worker，负责采集当前 Chrome 豆包登录态（sessionid / LARK_SUITE_ACCESS_TOKEN 真实 web_device_id / s_v_web_id / 全局兜底 msToken）与页面/输入框就绪状态、维持对本地 Doubao Free API 服务的 HTTP 长轮询（旧自定义端口连不上时自动回退 runtime-config.json）、将任务分发至豆包标签页执行，同时向弹窗提供状态与一键自测接口。
+ * @description 扩展后台 Service Worker，负责采集当前 Chrome 豆包登录态（sessionid / LARK_SUITE_ACCESS_TOKEN 真实 web_device_id / s_v_web_id / 全局兜底 msToken）与页面/可见输入框就绪状态、维持对本地 Doubao Free API 服务的 HTTP 长轮询（旧自定义端口连不上时带 3s 超时探测自动回退 runtime-config.json）、将任务分发至豆包标签页执行，同时向弹窗提供状态与一键自测接口。
  */
 
 const DEFAULT_SERVER_URL = "http://127.0.0.1:5566";
@@ -245,8 +245,13 @@ async function runPollLoop() {
                     continue;
                 }
                 if (cfg.runtimeDefaultUrl && cfg.serverUrl !== cfg.runtimeDefaultUrl) {
+                    const probeController = new AbortController();
+                    const probeTimer = setTimeout(() => probeController.abort(), 3000);
                     try {
-                        const probe = await fetch(`${cfg.runtimeDefaultUrl}/ping`, { method: "GET" });
+                        const probe = await fetch(`${cfg.runtimeDefaultUrl}/ping`, {
+                            method: "GET",
+                            signal: probeController.signal,
+                        });
                         if (probe.ok) {
                             await chrome.storage.local.remove("customServerUrl");
                             lastState.serverUrl = cfg.runtimeDefaultUrl;
@@ -255,6 +260,8 @@ async function runPollLoop() {
                         }
                     } catch {
                         // ignore probe failure
+                    } finally {
+                        clearTimeout(probeTimer);
                     }
                 }
                 lastState.connected = false;

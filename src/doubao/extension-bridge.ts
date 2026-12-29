@@ -1,6 +1,6 @@
 /**
  * @file extension-bridge.ts
- * @description 豆包浏览器扩展 HTTP 长轮询与流式分片桥接器，允许普通 Chrome（零 Playwright、零 CDP）安装 doubao-bridge 插件后直接把匹配账号的 API 请求路由至真实豆包页面 MAIN world 原生 window.fetch() 执行并流式回传 SSE。就绪判定等待页面完整加载、输入框渲染并稳定 2.5s（不再硬等 msToken），保活窗口 90s。
+ * @description 豆包浏览器扩展 HTTP 长轮询与流式分片桥接器，允许普通 Chrome（零 Playwright、零 CDP）安装 doubao-bridge 插件后直接把匹配账号的 API 请求路由至真实豆包页面 MAIN world 原生 window.fetch() 执行并流式回传 SSE。就绪判定等待页面完整加载、可见输入框渲染并稳定 2.5s（兼容未上报 UI 状态的旧扩展，12s 兜底放行后记忆以免重复阻塞），保活窗口 90s。
  */
 
 import crypto from "crypto";
@@ -62,6 +62,9 @@ interface ExtensionClientState {
     pageLoaded: boolean;
     hasInputBox: boolean;
     inputReadyAt: number;
+    connectedAt: number;
+    reportsPageState: boolean;
+    fallbackReady: boolean;
     tabUrl: string;
     lastSeen: number;
     lastActivityAt: number;
@@ -156,6 +159,11 @@ class DoubaoExtensionBridge {
     }
 
     private isClientReady(client: ExtensionClientState): boolean {
+        if (!this.hasBaseReady(client)) return false;
+        if (client.fallbackReady) return true;
+        if (!client.reportsPageState) {
+            return Date.now() - client.connectedAt >= 4_000;
+        }
         return this.isPageUiReady(client) && client.inputReadyAt > 0 && Date.now() - client.inputReadyAt >= PAGE_SETTLE_MS;
     }
 
@@ -228,6 +236,7 @@ class DoubaoExtensionBridge {
                 return;
             }
             if (client && this.hasBaseReady(client) && Date.now() - startedAt >= 12_000) {
+                client.fallbackReady = true;
                 return;
             }
             await new Promise<void>((resolve) => {
@@ -326,6 +335,9 @@ class DoubaoExtensionBridge {
                 pageLoaded: Boolean(meta?.pageLoaded),
                 hasInputBox: Boolean(meta?.hasInputBox),
                 inputReadyAt: 0,
+                connectedAt: now,
+                reportsPageState: typeof meta?.pageLoaded === "boolean" || typeof meta?.hasInputBox === "boolean",
+                fallbackReady: false,
                 tabUrl: String(meta?.tabUrl || "").trim(),
                 lastSeen: now,
                 lastActivityAt: now,
@@ -353,12 +365,22 @@ class DoubaoExtensionBridge {
             if (meta?.msToken && String(meta.msToken).trim().length >= 120) {
                 client.msToken = String(meta.msToken).trim();
             }
+            const prevUiReady = client.pageLoaded && client.hasInputBox;
             if (typeof meta?.hasBdms === "boolean") client.hasBdms = meta.hasBdms;
-            if (typeof meta?.pageLoaded === "boolean") client.pageLoaded = meta.pageLoaded;
-            if (typeof meta?.hasInputBox === "boolean") client.hasInputBox = meta.hasInputBox;
+            if (typeof meta?.pageLoaded === "boolean") {
+                client.reportsPageState = true;
+                client.pageLoaded = meta.pageLoaded;
+            }
+            if (typeof meta?.hasInputBox === "boolean") {
+                client.reportsPageState = true;
+                client.hasInputBox = meta.hasInputBox;
+            }
             if (meta?.tabUrl) client.tabUrl = String(meta.tabUrl).trim();
-            if (!client.hasInputBox || !client.pageLoaded) {
+            if (client.reportsPageState && (!client.hasInputBox || !client.pageLoaded)) {
                 client.inputReadyAt = 0;
+                if (prevUiReady || meta?.pageLoaded === false) {
+                    client.fallbackReady = false;
+                }
             } else if (this.isPageUiReady(client) && client.inputReadyAt === 0) {
                 client.inputReadyAt = now;
             }

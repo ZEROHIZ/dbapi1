@@ -1,6 +1,6 @@
 /**
  * @file page-bridge.js
- * @description 注入到 https://www.doubao.com MAIN world 的桥接脚本，在真实浏览器页面环境中执行原生 window.fetch()（自动携带 Cookie / bdms 签名 / x-tt-passport-csrf-token）并流式回传响应分片，上报页面加载与输入框就绪状态，支持 config/pull 显式预热同步与首次预热间隔缓冲，同时提供一键生图自测能力。
+ * @description 注入到 https://www.doubao.com MAIN world 的桥接脚本，在真实浏览器页面环境中执行原生 window.fetch()（自动携带 Cookie / bdms 签名 / x-tt-passport-csrf-token）并流式回传响应分片，上报页面加载与可见输入框就绪状态，支持 config/pull 显式预热同步与首次预热间隔缓冲，同时提供一键生图自测能力。
  */
 
 (() => {
@@ -135,6 +135,22 @@
         return m && m[1] ? decodeURIComponent(m[1]) : "";
     }
 
+    function hasVisibleInputBox() {
+        try {
+            const nodes = document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]');
+            for (const el of nodes) {
+                const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+                const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                if (style && (style.display === "none" || style.visibility === "hidden")) continue;
+                return true;
+            }
+        } catch {
+            // ignore
+        }
+        return false;
+    }
+
     function readPageEnv() {
         let webId = "";
         try {
@@ -147,7 +163,7 @@
             fp: readCookieValue("s_v_web_id"),
             hasBdms: typeof window.bdms !== "undefined",
             pageLoaded: document.readyState === "complete",
-            hasInputBox: Boolean(document.querySelector('textarea, [contenteditable="true"], [role="textbox"]')),
+            hasInputBox: hasVisibleInputBox(),
             tabUrl: location.href,
         };
     }
