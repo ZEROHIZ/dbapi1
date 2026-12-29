@@ -3,7 +3,11 @@
   "name": "Doubao API Bridge",
   "version": "1.0.1",
   "description": "零 Playwright / 零 CDP：将本地 Doubao Free API 请求桥接到当前 Chrome 豆包页面 MAIN world 原生 window.fetch() 执行。",
-  "permissions": ["cookies", "storage", "tabs"],
+  "permissions": [
+    "cookies",
+    "storage",
+    "tabs"
+  ],
   "host_permissions": [
     "https://*.doubao.com/*",
     "https://doubao.com/*",
@@ -20,16 +24,23 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://www.doubao.com/*"],
-      "js": ["page-bridge.js"],
+      "matches": [
+        "https://www.doubao.com/*"
+      ],
+      "js": [
+        "page-bridge.js"
+      ],
       "world": "MAIN",
       "run_at": "document_idle"
     },
     {
-      "matches": ["https://www.doubao.com/*"],
-      "js": ["content-relay.js"],
+      "matches": [
+        "https://www.doubao.com/*"
+      ],
+      "js": [
+        "content-relay.js"
+      ],
       "run_at": "document_idle"
     }
   ]
 }
-
