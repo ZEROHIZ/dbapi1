@@ -10,6 +10,7 @@ import ping from "./ping.ts";
 import token from './token.js';
 import models from './models.ts';
 import admin from './admin.ts';
+import extension from './extension.ts';
 import jimengVideos from '@/jimeng/routes/videos.ts';
 
 export default [
@@ -35,5 +36,6 @@ export default [
     token,
     models,
     admin,
+    extension,
     jimengVideos
 ];

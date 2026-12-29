@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "Doubao API Bridge",
+  "version": "1.0.0",
+  "description": "零 Playwright / 零 CDP：将本地 Doubao Free API 请求桥接到当前 Chrome 豆包页面 MAIN world 原生 window.fetch() 执行。",
+  "permissions": ["cookies", "storage", "tabs"],
+  "host_permissions": [
+    "https://www.doubao.com/*",
+    "https://*.bytedance.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Doubao API Bridge"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.doubao.com/*"],
+      "js": ["page-bridge.js"],
+      "world": "MAIN",
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://www.doubao.com/*"],
+      "js": ["content-relay.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
+

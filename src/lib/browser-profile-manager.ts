@@ -13,6 +13,7 @@ import fs from "fs-extra";
 import puppeteer from "puppeteer-core";
 
 import chat from "@/api/controllers/chat.ts";
+import config from "@/lib/config.ts";
 import logger from "@/lib/logger.ts";
 import util from "@/lib/util.ts";
 import type {
@@ -88,6 +89,32 @@ interface WarmupResult {
 }
 
 class BrowserProfileManager {
+  public getBridgeExtensionDir(): string {
+    return path.resolve(process.cwd(), "browser-extension", "doubao-bridge");
+  }
+
+  public async syncBridgeRuntimeConfig(): Promise<string> {
+    const extDir = this.getBridgeExtensionDir();
+    const manifestPath = path.join(extDir, "manifest.json");
+    if (!(await fs.pathExists(manifestPath))) {
+      return "";
+    }
+    const port = Number(config?.service?.port || 5566);
+    const runtimeConfigPath = path.join(extDir, "runtime-config.json");
+    const desired = JSON.stringify({ serverUrl: `http://127.0.0.1:${port}` }, null, 2) + "\n";
+    try {
+      const current = (await fs.pathExists(runtimeConfigPath))
+        ? await fs.readFile(runtimeConfigPath, "utf8")
+        : "";
+      if (current !== desired) {
+        await fs.writeFile(runtimeConfigPath, desired, "utf8");
+      }
+    } catch (err: any) {
+      logger.warn(`[BrowserProfileManager] 写入扩展 runtime-config.json 失败: ${err?.message || err}`);
+    }
+    return extDir;
+  }
+
   public async openProfile(account: Account, settings: Settings) {
     this.assertBrowserProfileSupported();
     const browserPath = this.resolveExecutablePath(
@@ -96,9 +123,11 @@ class BrowserProfileManager {
     const userDataDir = this.resolveUserDataDir(account);
     await fs.ensureDir(userDataDir);
 
+    const extDir = await this.syncBridgeRuntimeConfig();
     const targetUrl = (account.targetUrl || "").trim() || DEFAULT_TARGET_URL;
     const args = [
       ...this.buildBrowserArgs(account, userDataDir),
+      ...(extDir ? [`--load-extension=${extDir}`] : []),
       "--remote-debugging-port=0",
       "--new-window",
       targetUrl,

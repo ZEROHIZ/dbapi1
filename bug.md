@@ -2110,3 +2110,23 @@ if errorlevel 1 goto :fail
   - 新增 `extractDeviceIdFromLarkToken()` 从 `LARK_SUITE_ACCESS_TOKEN` JWT 解析真实 `web_device_id`（回退 `pageWebId`），出站请求对齐 `device_id` / `web_id` / `tea_uuid` / `fp` 及实时 `msToken`。
   - 在流式与非流式浏览器 `fetch()` 中自动读取并附带 `x-tt-passport-csrf-token`。
   - 新增 `request` 监听器输出 `/chat/completion` 实际出站的 `msToken` / `a_bogus` / `device_id` / `web_id` / `fp` 诊断日志。
+
+---
+
+## Bug #72: Playwright `launchPersistentContext` + CDP 触发 `710022004`，改为干净 `spawn` + 自动加载 `doubao-bridge` 扩展桥接（零 Playwright、零 CDP、按需启停）
+
+**日期**：2026-12-29
+
+### 问题描述
+对比实测（同一台机器、同一浏览器、同一账号）：
+- 携带完整 `msToken`（184 位）、`a_bogus`（184 位）、`fp`、`web_id`、`device_id`、`x-tt-passport-csrf-token` 时，Playwright `launchPersistentContext` + `page.evaluate(fetch)` 仍会在 `+295ms` 命中 `710022004`；
+- 相同请求参数通过原生 Chrome 加载 `doubao-bridge` 扩展在页面 `MAIN` world 直接调用 `window.fetch()`，连续多次点击均直接通过风控（`SSE_ACK_PASSED`）。
+
+### 根本原因
+`playwright-core` 底层硬编码注入了 `--enable-unsafe-swiftshader`、`--no-sandbox`、`--disable-extensions`、`--remote-debugging-pipe` 等 35+ 自动化标志以及 CDP 调试上下文，导致 `shark_admin` 将请求判定为自动化环境。
+
+### 修复方案
+- 新增 Chrome MV3 扩展 [browser-extension/doubao-bridge/](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge)（含 `runtime-config.json` 自动同步端口，默认优先读取 `runtime-config.json`）。
+- 新增服务端 HTTP 长轮询流式桥接 [src/doubao/extension-bridge.ts](file:///d:/daima/doubao-free-api-master/src/doubao/extension-bridge.ts) 与路由 [src/api/routes/extension.ts](file:///d:/daima/doubao-free-api-master/src/api/routes/extension.ts)（`/_ext/*`），按 `sessionid` 精确匹配账号隔离多开，并新增 `waitForClientReady()` / `activeRequests` / `disconnectClientByToken()` 支撑按需启停。
+- [src/lib/browser-profile-manager.ts](file:///d:/daima/doubao-free-api-master/src/lib/browser-profile-manager.ts) 新增 `syncBridgeRuntimeConfig()` 并在 `openProfile()` 自动附带 `--load-extension=.../browser-extension/doubao-bridge`。
+- [src/doubao/browser-service.ts](file:///d:/daima/doubao-free-api-master/src/doubao/browser-service.ts) 升级调度优先级：在线扩展直接复用；绑定持久化档案且非 `headless` 时用干净 `spawn(chrome.exe)` + `--load-extension` 按需拉起（实测 `fingerprint-chromium 144` 可正常加载并生成 Service Worker / `Local Extension Settings`），空闲超时自动 `taskkill /T /F`（Linux/macOS `SIGTERM`）释放内存；仅无绑定档案或 `headless` 回退原有 Playwright 路径。

@@ -1,8 +1,9 @@
 /**
  * @file browser-service.ts
- * @description 豆包按需非驻留浏览器请求服务，优先复用账号绑定的持久化浏览器档案（运行中走 connectOverCDP 附加且空闲不关窗，未运行走 launchPersistentContext 启动且空闲自动退出释放锁，无绑定档案时回退临时上下文）。支持三档窗口模式（offscreen 屏幕外有头 / visible 可见窗口 / headless 纯无头），等待 mssdk/.bytedance.com 签发实时 msToken 后再发请求，从 LARK_SUITE_ACCESS_TOKEN 解析真实 web_device_id 对齐 device_id，注入 x-tt-passport-csrf-token 头并记录实际出站签名参数诊断日志，使用基于 Symbol 的拉取式缓冲桥回传 SSE 分片。
+ * @description 豆包浏览器请求服务：优先级 0 复用已在线的 Chrome 扩展 doubao-bridge；优先级 1 针对绑定持久化档案且非 headless 模式，按【打开浏览器】同款干净 spawn(chrome.exe) + --load-extension 按需拉起（零 Playwright、零 CDP、空闲自动结束进程）；仅纯 sessionid 无绑定档案或 headless 模式才回退原有 Playwright 路径。
  */
 
+import { spawn, execFile, ChildProcess } from "child_process";
 import crypto from "crypto";
 import path from "path";
 import { PassThrough } from "stream";
@@ -10,6 +11,7 @@ import fs from "fs-extra";
 import { chromium, Browser, BrowserContext, Page } from "playwright-core";
 import logger from "@/lib/logger.ts";
 import type { AccountContext } from "@/doubao/client.ts";
+import { doubaoExtensionBridge } from "@/doubao/extension-bridge.ts";
 import {
     DoubaoBrowserWindowMode,
     formatRiskControlDetail,
@@ -49,6 +51,19 @@ interface BrowserSession {
     pageWebId: string;
     pageDeviceId: string;
     streams: Map<string, ActiveStreamHandle>;
+}
+
+interface ManagedExtensionProcess {
+    key: string;
+    token: string;
+    userDataDir: string;
+    pid: number;
+    child: ChildProcess;
+    windowMode: DoubaoBrowserWindowMode;
+    startedAt: number;
+    lastUsed: number;
+    exited: boolean;
+    exitCode: number | null;
 }
 
 export interface BrowserRequestOptions {
@@ -220,6 +235,8 @@ class DoubaoBrowserService {
     private launchPromise: Promise<Browser> | null = null;
     private sessions = new Map<string, BrowserSession>();
     private contextInitPromises = new Map<string, Promise<BrowserSession>>();
+    private managedExtProcesses = new Map<string, ManagedExtensionProcess>();
+    private managedExtLaunchPromises = new Map<string, Promise<void>>();
     private idleTimer: NodeJS.Timeout | null = null;
     private sweepInterval: NodeJS.Timeout;
 
@@ -229,6 +246,158 @@ class DoubaoBrowserService {
         }, 15_000);
         if (typeof this.sweepInterval.unref === "function") {
             this.sweepInterval.unref();
+        }
+        process.once("exit", () => {
+            for (const proc of this.managedExtProcesses.values()) {
+                try {
+                    if (!proc.exited && proc.pid > 0) {
+                        proc.child.kill();
+                    }
+                } catch {
+                    // ignore
+                }
+            }
+        });
+    }
+
+    private killManagedProcess(proc: ManagedExtensionProcess) {
+        if (this.managedExtProcesses.get(proc.key) === proc) {
+            this.managedExtProcesses.delete(proc.key);
+        }
+        doubaoExtensionBridge.disconnectClientByToken(proc.token);
+        if (proc.exited) return;
+        proc.exited = true;
+        try {
+            if (process.platform === "win32" && proc.pid > 0) {
+                execFile("taskkill", ["/PID", String(proc.pid), "/T", "/F"], () => { });
+            } else {
+                proc.child.kill("SIGTERM");
+            }
+        } catch {
+            // ignore
+        }
+    }
+
+    private async ensureCleanExtensionProcess(
+        context: AccountContext,
+        userDataDir: string,
+        wantMode: DoubaoBrowserWindowMode
+    ): Promise<void> {
+        const key = context.accountId || context.token || "default";
+        if (doubaoExtensionBridge.hasConnectedClient(context.token)) {
+            return;
+        }
+        const existingProc = this.managedExtProcesses.get(key);
+        if (existingProc && !existingProc.exited) {
+            if (existingProc.windowMode !== wantMode && doubaoExtensionBridge.getClientActivity(existingProc.token).activeRequests === 0) {
+                this.killManagedProcess(existingProc);
+            } else {
+                await doubaoExtensionBridge.waitForClientReady(
+                    context.token,
+                    25_000,
+                    () => existingProc.exited ? "按需拉起的浏览器进程已提前退出（档案可能被未加载插件的旧窗口占用）" : null
+                );
+                return;
+            }
+        }
+        const inflight = this.managedExtLaunchPromises.get(key);
+        if (inflight) {
+            return await inflight;
+        }
+
+        const launchTask = (async () => {
+            const [{ default: AccountManager }, { default: BrowserProfileManager }] = await Promise.all([
+                import("@/lib/account-manager.ts"),
+                import("@/lib/browser-profile-manager.ts"),
+            ]);
+            const extDir = await BrowserProfileManager.syncBridgeRuntimeConfig();
+            if (!extDir) {
+                throw new Error("未找到 doubao-bridge 扩展目录");
+            }
+            const configuredPath =
+                context.browserExecutablePath || AccountManager.getSettings().browserExecutablePath || "";
+            const executablePath = BrowserProfileManager.resolveExecutablePath(configuredPath);
+            const seed = deriveFingerprintSeed(key, context.browserFingerprintSeed);
+            const windowArgs =
+                wantMode === "visible"
+                    ? ["--window-size=1280,800"]
+                    : ["--window-position=-2400,-2400", "--window-size=1280,720"];
+            const args = [
+                `--user-data-dir=${userDataDir}`,
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--disable-blink-features=AutomationControlled",
+                `--fingerprint=${seed}`,
+                "--fingerprint-platform=windows",
+                "--fingerprint-brand=Chrome",
+                `--load-extension=${extDir}`,
+                ...windowArgs,
+                "--new-window",
+                DEFAULT_DOUBAO_CHAT_URL,
+            ];
+
+            logger.info(
+                `[DoubaoBrowserService] 按需干净启动浏览器+扩展账号 [${key}] (mode=clean-ext/${wantMode}, seed=${seed}): ${userDataDir}`
+            );
+            const child = spawn(executablePath, args, {
+                stdio: "ignore",
+                windowsHide: false,
+                cwd: path.dirname(executablePath),
+            });
+            await new Promise<void>((resolve, reject) => {
+                child.once("spawn", () => resolve());
+                child.once("error", (err) => reject(err));
+            });
+
+            const proc: ManagedExtensionProcess = {
+                key,
+                token: context.token,
+                userDataDir,
+                pid: child.pid || 0,
+                child,
+                windowMode: wantMode,
+                startedAt: Date.now(),
+                lastUsed: Date.now(),
+                exited: false,
+                exitCode: null,
+            };
+            this.managedExtProcesses.set(key, proc);
+
+            child.once("exit", (code) => {
+                proc.exited = true;
+                proc.exitCode = code;
+                if (this.managedExtProcesses.get(key) === proc) {
+                    this.managedExtProcesses.delete(key);
+                }
+                doubaoExtensionBridge.disconnectClientByToken(proc.token);
+            });
+
+            try {
+                await doubaoExtensionBridge.waitForClientReady(
+                    context.token,
+                    25_000,
+                    () =>
+                        proc.exited
+                            ? "该账号绑定浏览器档案可能已被未加载插件的旧窗口占用，请先关闭旧窗口或点后台【打开浏览器】重新打开"
+                            : null
+                );
+                proc.lastUsed = Date.now();
+                logger.success(
+                    `[DoubaoBrowserService] 干净浏览器+扩展账号 [${key}] 已就绪 (pid=${proc.pid}, +${Date.now() - proc.startedAt}ms)`
+                );
+            } catch (err) {
+                this.killManagedProcess(proc);
+                throw err;
+            }
+        })();
+
+        this.managedExtLaunchPromises.set(key, launchTask);
+        try {
+            await launchTask;
+        } finally {
+            this.managedExtLaunchPromises.delete(key);
         }
     }
 
@@ -753,6 +922,40 @@ class DoubaoBrowserService {
         context: AccountContext,
         options: BrowserRequestOptions = {}
     ): Promise<BrowserResponse> {
+        const key = context.accountId || context.token || "default";
+        const runViaExtension = async (): Promise<BrowserResponse> => {
+            const managed = this.managedExtProcesses.get(key);
+            if (managed) managed.lastUsed = Date.now();
+            try {
+                return await doubaoExtensionBridge.request(method, url, context, options);
+            } finally {
+                const currentManaged = this.managedExtProcesses.get(key);
+                if (currentManaged) currentManaged.lastUsed = Date.now();
+                this.getIdleCloseMs()
+                    .then((idleMs) => this.scheduleIdleCleanup(idleMs))
+                    .catch(() => { });
+            }
+        };
+
+        // 优先级 0：已在线的 doubao-bridge 扩展（零 Playwright、零 CDP）
+        if (doubaoExtensionBridge.hasConnectedClient(context.token)) {
+            return await runViaExtension();
+        }
+
+        // 优先级 1：有绑定持久化档案且非 headless 模式时，按【打开浏览器】同款干净 spawn + --load-extension 按需拉起
+        const wantMode = await this.getWindowMode();
+        if (wantMode !== "headless") {
+            const userDataDir = await this.resolveBoundUserDataDir(context);
+            if (userDataDir) {
+                const { default: BrowserProfileManager } = await import("@/lib/browser-profile-manager.ts");
+                const extDir = await BrowserProfileManager.syncBridgeRuntimeConfig();
+                if (extDir) {
+                    await this.ensureCleanExtensionProcess(context, userDataDir, wantMode);
+                    return await runViaExtension();
+                }
+            }
+        }
+
         const session = await this.getOrCreateSession(context);
         let finalUrl = url;
         let finalDeviceId = "";
@@ -1179,6 +1382,16 @@ class DoubaoBrowserService {
     public async cleanupIdleSessions(): Promise<void> {
         const idleMs = await this.getIdleCloseMs();
         const now = Date.now();
+        for (const proc of [...this.managedExtProcesses.values()]) {
+            const act = doubaoExtensionBridge.getClientActivity(proc.token);
+            const lastActive = Math.max(proc.lastUsed, act.lastActivityAt);
+            if (act.activeRequests === 0 && now - lastActive >= idleMs) {
+                logger.info(
+                    `[DoubaoBrowserService] 空闲超时，自动关闭按需拉起的干净浏览器进程释放内存: ${proc.key} (pid=${proc.pid})`
+                );
+                this.killManagedProcess(proc);
+            }
+        }
         for (const session of [...this.sessions.values()]) {
             if (session.activeRequests === 0 && now - session.lastUsed >= idleMs) {
                 if (session.mode === "cdp") {
