@@ -1,6 +1,6 @@
 /**
  * @file browser-service.ts
- * @description 豆包按需非驻留浏览器请求服务，优先复用账号绑定的持久化浏览器档案（运行中走 connectOverCDP 附加且空闲不关窗，未运行走 launchPersistentContext 启动且空闲自动退出释放锁，无绑定档案时回退临时上下文）。支持三档窗口模式（offscreen 屏幕外有头 / visible 可见窗口 / headless 纯无头），保持 fingerprint-chromium 原生指纹与 UA 一致，保留真实 device_id 并剥离 URL 中的旧 msToken/a_bogus 以交由 ByteDance bdms fetch hook 自动从 Cookie 注入与签名，使用基于 Symbol 的拉取式缓冲桥回传 SSE 分片并输出结构化风控诊断日志。
+ * @description 豆包按需非驻留浏览器请求服务，优先复用账号绑定的持久化浏览器档案（运行中走 connectOverCDP 附加且空闲不关窗，未运行走 launchPersistentContext 启动且空闲自动退出释放锁，无绑定档案时回退临时上下文）。支持三档窗口模式（offscreen 屏幕外有头 / visible 可见窗口 / headless 纯无头），等待 mssdk/.bytedance.com 签发实时 msToken 后再发请求，从 LARK_SUITE_ACCESS_TOKEN 解析真实 web_device_id 对齐 device_id，注入 x-tt-passport-csrf-token 头并记录实际出站签名参数诊断日志，使用基于 Symbol 的拉取式缓冲桥回传 SSE 分片。
  */
 
 import crypto from "crypto";
@@ -47,6 +47,7 @@ interface BrowserSession {
     msToken: string;
     pageFp: string;
     pageWebId: string;
+    pageDeviceId: string;
     streams: Map<string, ActiveStreamHandle>;
 }
 
@@ -167,6 +168,20 @@ async function readDevToolsWsEndpoint(userDataDir: string): Promise<string | nul
         }
     } catch {
         return null;
+    }
+}
+
+function extractDeviceIdFromLarkToken(token: string): string {
+    if (!token) return "";
+    try {
+        const parts = token.split(".");
+        if (parts.length < 2) return "";
+        const payloadJson = Buffer.from(parts[1], "base64url").toString("utf8");
+        const payload = JSON.parse(payloadJson);
+        const raw = String(payload?.session_extra?.web_device_id || "").trim();
+        return /^\d+$/.test(raw) ? raw : "";
+    } catch {
+        return "";
     }
 }
 
@@ -380,6 +395,25 @@ class DoubaoBrowserService {
             }
         });
 
+        // 记录 /chat/completion 实际出站的查询参数长度（含 bdms 注入后的 msToken / a_bogus / device_id / web_id / fp）
+        session.page.on("request", (req) => {
+            try {
+                const reqUrl = req.url();
+                if (!reqUrl.includes("/chat/completion")) return;
+                const u = new URL(reqUrl);
+                const ms = u.searchParams.get("msToken") || "";
+                const ab = u.searchParams.get("a_bogus") || "";
+                const did = u.searchParams.get("device_id") || "none";
+                const wid = u.searchParams.get("web_id") || "none";
+                const fp = u.searchParams.get("fp") || "";
+                logger.info(
+                    `[DoubaoBrowserService] 出站签名检查 /chat/completion: msToken=${ms ? `len(${ms.length})` : "none"} | a_bogus=${ab ? `len(${ab.length})` : "none"} | device_id=${did} | web_id=${wid} | fp=${fp ? `${fp.slice(0, 18)}...` : "none"}`
+                );
+            } catch {
+                // ignore
+            }
+        });
+
         session.page.once("close", () => {
             for (const handle of [...session.streams.values()]) {
                 handle.cancel();
@@ -409,17 +443,24 @@ class DoubaoBrowserService {
                 logger.info(`[DoubaoBrowserService] 账号 [${key}] 复用已打开的豆包页面 (${modeLabel})`);
             }
 
-            const maxWaitMs = alreadyOnDoubao ? 5_000 : 12_000;
+            const maxWaitMs = alreadyOnDoubao ? 5_000 : 18_000;
             const startWait = Date.now();
             while (Date.now() - startWait < maxWaitMs) {
-                const ready = await page
+                const hasBdms = await page
                     .evaluate(() => typeof (window as any).bdms !== "undefined")
                     .catch(() => false);
-                if (ready) {
-                    const hasCookie = await page
-                        .evaluate(() => document.cookie.includes("msToken=") || document.cookie.includes("s_v_web_id="))
-                        .catch(() => false);
-                    if (alreadyOnDoubao || hasCookie || session.msToken) {
+                if (hasBdms) {
+                    if (alreadyOnDoubao || session.msToken.length >= 120) {
+                        break;
+                    }
+                    const liveCookies = await session.context
+                        .cookies(["https://www.doubao.com", "https://mssdk.bytedance.com"])
+                        .catch(() => []);
+                    const liveMs = liveCookies.find(
+                        (c) => String(c.name || "").toLowerCase() === "mstoken" && String(c.value || "").length >= 120
+                    );
+                    if (liveMs?.value) {
+                        session.msToken = liveMs.value;
                         break;
                     }
                 }
@@ -443,9 +484,19 @@ class DoubaoBrowserService {
                     };
                 })
                 .catch(() => ({ webId: "", fp: "", msToken: "" }));
+            const ctxCookies = await session.context
+                .cookies(["https://www.doubao.com", "https://mssdk.bytedance.com"])
+                .catch(() => []);
+            const larkCookie = ctxCookies.find((c) => c.name === "LARK_SUITE_ACCESS_TOKEN");
+            const liveMsCookie = ctxCookies.find(
+                (c) => String(c.name || "").toLowerCase() === "mstoken" && String(c.value || "").length >= 120
+            );
             session.pageFp = pageIds.fp || "";
             session.pageWebId = pageIds.webId || "";
-            if (!session.msToken && pageIds.msToken && pageIds.msToken.length >= 120) {
+            session.pageDeviceId = extractDeviceIdFromLarkToken(larkCookie?.value || "") || pageIds.webId || "";
+            if (!session.msToken && liveMsCookie?.value) {
+                session.msToken = liveMsCookie.value;
+            } else if (!session.msToken && pageIds.msToken && pageIds.msToken.length >= 120) {
                 session.msToken = pageIds.msToken;
             }
             if (!alreadyOnDoubao) {
@@ -459,7 +510,7 @@ class DoubaoBrowserService {
             logger.info(
                 `[DoubaoBrowserService] 账号 [${key}] 页面环境已就绪 (${modeLabel}, msToken=${session.msToken ? `len(${session.msToken.length})` : "none"
                 }, pageFp=${session.pageFp ? `${session.pageFp.slice(0, 18)}...` : "none"}, pageWebId=${session.pageWebId || "none"
-                })`
+                }, pageDeviceId=${session.pageDeviceId || "none"})`
             );
         } catch (err: any) {
             logger.warn(`[DoubaoBrowserService] 页面加载超时或异常，尝试继续执行 fetch: ${err?.message || err}`);
@@ -548,9 +599,10 @@ class DoubaoBrowserService {
                             lastUsed: Date.now(),
                             activeRequests: 0,
                             cookieSignature,
-                            msToken: context.msToken || "",
+                            msToken: "",
                             pageFp: "",
                             pageWebId: "",
+                            pageDeviceId: "",
                             streams: new Map<string, ActiveStreamHandle>(),
                         };
                         cdpBrowser.on("disconnected", () => {
@@ -617,9 +669,10 @@ class DoubaoBrowserService {
                     lastUsed: Date.now(),
                     activeRequests: 0,
                     cookieSignature,
-                    msToken: context.msToken || "",
+                    msToken: "",
                     pageFp: "",
                     pageWebId: "",
+                    pageDeviceId: "",
                     streams: new Map<string, ActiveStreamHandle>(),
                 };
                 browserContext.once("close", () => {
@@ -677,6 +730,7 @@ class DoubaoBrowserService {
                 msToken: context.msToken || "",
                 pageFp: "",
                 pageWebId: "",
+                pageDeviceId: "",
                 streams: new Map<string, ActiveStreamHandle>(),
             };
             this.attachSessionListeners(session, key);
@@ -701,12 +755,16 @@ class DoubaoBrowserService {
     ): Promise<BrowserResponse> {
         const session = await this.getOrCreateSession(context);
         let finalUrl = url;
+        let finalDeviceId = "";
         const hasStoredCookies = (context.browserCookies || []).length > 0;
         try {
             const urlObj = new URL(url);
-            // 剥离旧/预填的 msToken 与 a_bogus，交由页面 bdms fetch hook 自动从 Cookie 读取最新 msToken 并签名匹配的 a_bogus
+            // 先移除预填/过期的 a_bogus 与 msToken，若当前会话已拿到实时 mssdk msToken 则显式填入
             urlObj.searchParams.delete("msToken");
             urlObj.searchParams.delete("a_bogus");
+            if (session.msToken && session.msToken.length >= 120) {
+                urlObj.searchParams.set("msToken", session.msToken);
+            }
             if (session.pageFp) {
                 urlObj.searchParams.set("fp", session.pageFp);
             }
@@ -714,6 +772,10 @@ class DoubaoBrowserService {
                 urlObj.searchParams.set("web_id", session.pageWebId);
                 urlObj.searchParams.set("tea_uuid", session.pageWebId);
             }
+            if (session.pageDeviceId && (!hasStoredCookies || session.mode !== "ephemeral")) {
+                urlObj.searchParams.set("device_id", session.pageDeviceId);
+            }
+            finalDeviceId = urlObj.searchParams.get("device_id") || "none";
             finalUrl = urlObj.toString();
         } catch {
             // keep original url
@@ -739,7 +801,7 @@ class DoubaoBrowserService {
         })();
 
         logger.info(
-            `[DoubaoBrowserService] 发起浏览器请求 ${upperMethod} ${pathname} (mode=${modeLabel}, msToken=auto(bdms))`
+            `[DoubaoBrowserService] 发起浏览器请求 ${upperMethod} ${pathname} (mode=${modeLabel}, msToken=${session.msToken ? `len(${session.msToken.length})` : "auto(bdms)"}, deviceId=${finalDeviceId})`
         );
 
         if (options.responseType === "stream") {
@@ -753,9 +815,17 @@ class DoubaoBrowserService {
             const response = await session.page.evaluate(
                 async ({ reqUrl, reqMethod, reqHeaders, reqBody }) => {
                     try {
+                        const finalHeaders: Record<string, string> = { ...(reqHeaders || {}) };
+                        const hasCsrf = Object.keys(finalHeaders).some((k) => k.toLowerCase() === "x-tt-passport-csrf-token");
+                        if (!hasCsrf) {
+                            const csrfMatch = document.cookie.match(/(?:^|;\s*)passport_csrf_token=([^;]+)/);
+                            if (csrfMatch && csrfMatch[1]) {
+                                finalHeaders["x-tt-passport-csrf-token"] = decodeURIComponent(csrfMatch[1]);
+                            }
+                        }
                         const res = await fetch(reqUrl, {
                             method: reqMethod,
-                            headers: reqHeaders,
+                            headers: finalHeaders,
                             body: reqMethod === "GET" || reqMethod === "HEAD" ? undefined : reqBody,
                             credentials: "include",
                         });
@@ -900,9 +970,17 @@ class DoubaoBrowserService {
                     }, reqTimeoutMs);
 
                     try {
+                        const finalHeaders: Record<string, string> = { ...(reqHeaders || {}) };
+                        const hasCsrf = Object.keys(finalHeaders).some((k) => k.toLowerCase() === "x-tt-passport-csrf-token");
+                        if (!hasCsrf) {
+                            const csrfMatch = document.cookie.match(/(?:^|;\s*)passport_csrf_token=([^;]+)/);
+                            if (csrfMatch && csrfMatch[1]) {
+                                finalHeaders["x-tt-passport-csrf-token"] = decodeURIComponent(csrfMatch[1]);
+                            }
+                        }
                         const res = await fetch(reqUrl, {
                             method: reqMethod,
-                            headers: reqHeaders,
+                            headers: finalHeaders,
                             body: reqMethod === "GET" || reqMethod === "HEAD" ? undefined : reqBody,
                             credentials: "include",
                         });

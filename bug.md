@@ -2089,3 +2089,24 @@ if errorlevel 1 goto :fail
   - 后台渠道列表增加「去验证」「解除风控」按钮及状态统计角标；
   - 移除本地固定次数拦截与编辑弹窗的固定上限输入框，改展示今日实际消耗及 `(已满)` 标记（次日零点或点重置自动恢复）。
 - [tests/unit/scheduler.test.ts](file:///d:/daima/doubao-free-api-master/tests/unit/scheduler.test.ts)：补充 `isCaptchaRiskError()` 单元测试。
+
+---
+
+## Bug #71: `Bug #70` 修改引入 `prepareDoubaoPage` 提前退出（`msToken=none`）及随机 `DeviceID` 回归暴露
+
+**日期**：2026-12-29
+
+### 问题描述
+部署 `aaa8bbc` 后，3 个持久化档案账号（`176` / `175` / `137113`）均在页面加载仅 `1.4~2.0s` 后就打印 `msToken=none` 并发出 `/chat/completion`，且 `DeviceID` 退回了 `accounts.json` 中的随机占位值（如 `7921527986668146250`），导致连续触发 `710022004`。
+
+### 根本原因
+1. `prepareDoubaoPage()` 判断就绪时包含了 `document.cookie.includes("s_v_web_id=")`。持久化档案磁盘里始终已存在旧 `s_v_web_id`，导致等待循环在 `mssdk.bytedance.com` 签发实时 `msToken` 之前就提前退出。
+2. 移除 `device_id` 对齐后，直接透传了 `accounts.json` 建号时随机生成的 `DeviceID`，未与真实登录态 `LARK_SUITE_ACCESS_TOKEN` JWT 中的 `session_extra.web_device_id` 对齐。
+3. 浏览器 `fetch()` 缺少 `x-tt-passport-csrf-token` 头，且缺少出站 `/chat/completion` 实际签名参数诊断日志。
+
+### 修复方案
+- 在 [src/doubao/browser-service.ts](file:///d:/daima/doubao-free-api-master/src/doubao/browser-service.ts) 中：
+  - `prepareDoubaoPage()` 移除 `s_v_web_id=` 提前退出条件，等待 `window.bdms` 就绪且拿到实时 `session.msToken` 或 `.bytedance.com`/`.doubao.com` 的 `msToken` Cookie（>=120 字符，上限 `18s`）；`cdp` / `persistent` 会话不再用 `accounts.json` 旧 `msToken` 初始化。
+  - 新增 `extractDeviceIdFromLarkToken()` 从 `LARK_SUITE_ACCESS_TOKEN` JWT 解析真实 `web_device_id`（回退 `pageWebId`），出站请求对齐 `device_id` / `web_id` / `tea_uuid` / `fp` 及实时 `msToken`。
+  - 在流式与非流式浏览器 `fetch()` 中自动读取并附带 `x-tt-passport-csrf-token`。
+  - 新增 `request` 监听器输出 `/chat/completion` 实际出站的 `msToken` / `a_bogus` / `device_id` / `web_id` / `fp` 诊断日志。
