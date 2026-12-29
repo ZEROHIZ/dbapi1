@@ -2150,3 +2150,22 @@ if errorlevel 1 goto :fail
 - [browser-extension/doubao-bridge/manifest.json](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/manifest.json)：`host_permissions` 补充 `"https://*.doubao.com/*"` 与 `"https://doubao.com/*"`，版本号升至 `1.0.1` 以刷新已缓存的 MV3 Service Worker。
 - [browser-extension/doubao-bridge/background.js](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/background.js)：`readAllDoubaoCookies()` 同时按 `url` 与 `domain` 查询并去重合并，`sessionId` 依次兜底 `sessionid` / `sessionid_ss` / `sid_tt`；存在豆包标签页时即使暂未检测到 `sessionid` 也上报 `/_ext/poll` 以便服务端输出诊断，并给空响应加 `300ms` 防空转延时。
 - [src/doubao/extension-bridge.ts](file:///d:/daima/doubao-free-api-master/src/doubao/extension-bridge.ts)：未带 `sessionId` 的初始化轮询封顶 `1.5s`，且仍严格按 `sessionId === token` 匹配账号防止串号。
+
+---
+
+## Bug #74: 未交互新标签页触发 `710022004`，新增扩展/协议一次性预热（`/alice/user/config/pull` + `pc_version=3.51.5`）及持续时长记录
+
+**日期**：2026-12-29
+
+### 问题描述
+用户实测发现：即使用原生 Chrome 加载 `doubao-bridge` 插件，刚打开新标签页未交互时直接发请求也会命中 `710022004`；随便点击一下页面或对话框（伴随触发 `POST /alice/user/config/pull`，`{"objects":[145],"reason":2}`，网页版本已升至 `3.51.5`）后即可连续无限请求不再风控。
+
+### 修复方案
+- [browser-extension/doubao-bridge/page-bridge.js](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/page-bridge.js) & [manifest.json](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/manifest.json)（升至 `1.0.2`）：
+  - 首次 `/chat/completion` 前自动派发一次 `pointer/mouse/click/focus` 页面交互事件并调用 `POST /alice/user/config/pull`（`{"objects":[145],"reason":2}`，`pc_version=3.51.5`）；
+  - 不做定时轮询，仅在触发 `710022004` 时记录持续时长/请求次数并清空标记，下次请求自动重新预热。
+- [src/doubao/client.ts](file:///d:/daima/doubao-free-api-master/src/doubao/client.ts)：
+  - `DOUBAO_PC_VERSION` 升至 `"3.51.5"`；
+  - 纯协议模式发送 `/chat/completion` 前按账号仅预热一次 `POST /alice/user/config/pull`（并发去重）；
+  - 命中风控时日志输出本次预热持续秒数/分钟数及期间请求次数，写入历史记录（每账号保留最近 20 条）；在 `protocol` 模式下若非当次刚预热则自动重预热并重试 1 次。
+- [src/api/routes/extension.ts](file:///d:/daima/doubao-free-api-master/src/api/routes/extension.ts)：`GET /_ext/status` 增加 `protocolWarmups` 字段供随时查看各账号预热持续时间与历史记录。

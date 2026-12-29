@@ -5,6 +5,7 @@
 
 import Response from "@/lib/response/Response.ts";
 import { doubaoExtensionBridge } from "@/doubao/extension-bridge.ts";
+import { getProtocolWarmupStats } from "@/doubao/client.ts";
 
 export default {
     prefix: "/_ext",
@@ -13,6 +14,7 @@ export default {
             return new Response({
                 ok: true,
                 clients: doubaoExtensionBridge.getStatus(),
+                protocolWarmups: getProtocolWarmupStats(),
             });
         },
     },

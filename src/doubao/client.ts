@@ -32,7 +32,7 @@ export { buildCookieHeader };
 export const DOUBAO_ASSISTANT_ID = "497858";
 export const DOUBAO_BOT_ID = "7338286299411103781";
 export const DOUBAO_VERSION_CODE = "20800";
-export const DOUBAO_PC_VERSION = "3.51.0";
+export const DOUBAO_PC_VERSION = "3.51.5";
 export const DOUBAO_DEFAULT_FP = "verify_mo74hegl_65XSbmNq_VzEk_4xVN_82vA_eSxvgTxd2Jbb";
 
 export const DOUBAO_FAKE_HEADERS = {
@@ -159,6 +159,175 @@ function buildFullUrl(baseUrl: string, params: Record<string, any>): string {
     return urlObj.toString();
 }
 
+interface ProtocolWarmupHistoryItem {
+    warmedAt: number;
+    riskAt: number;
+    lifespanSec: number;
+    requests: number;
+}
+
+interface ProtocolWarmupState {
+    warmedAt: number;
+    requestCount: number;
+    lastLifespanSec?: number;
+    lastLifespanRequests?: number;
+    lastRiskAt?: number;
+    history: ProtocolWarmupHistoryItem[];
+}
+
+const protocolWarmupStates = new Map<string, ProtocolWarmupState>();
+const inFlightWarmups = new Map<string, Promise<void>>();
+const MAX_WARMUP_HISTORY = 20;
+
+function getWarmupAccountKey(context: AccountContext, token: string): string {
+    return context.accountId || token || "default";
+}
+
+function getWarmupDisplayLabel(accountKey: string): string {
+    try {
+        return AccountManager.getAccountDisplayName(accountKey) || accountKey.slice(0, 8);
+    } catch {
+        return accountKey.slice(0, 8);
+    }
+}
+
+function isProtocolWarmupTargetUri(uri: string): boolean {
+    const clean = String(uri || "").split("?")[0];
+    return clean === "/chat/completion" || clean === "/samantha/chat/completion";
+}
+
+function getOrCreateWarmupState(accountKey: string): ProtocolWarmupState {
+    let state = protocolWarmupStates.get(accountKey);
+    if (!state) {
+        state = {
+            warmedAt: 0,
+            requestCount: 0,
+            history: [],
+        };
+        protocolWarmupStates.set(accountKey, state);
+    }
+    return state;
+}
+
+/**
+ * 获取各账号协议预热（/alice/user/config/pull）的当前有效态与历史持续时长记录
+ */
+export function getProtocolWarmupStats() {
+    const now = Date.now();
+    return [...protocolWarmupStates.entries()].map(([accountKey, s]) => ({
+        accountKey,
+        accountLabel: getWarmupDisplayLabel(accountKey),
+        isWarmed: s.warmedAt > 0,
+        warmedAt: s.warmedAt,
+        currentAliveSec: s.warmedAt > 0 ? Number(((now - s.warmedAt) / 1000).toFixed(1)) : 0,
+        requestCount: s.requestCount,
+        lastLifespanSec: s.lastLifespanSec ?? null,
+        lastLifespanRequests: s.lastLifespanRequests ?? null,
+        lastRiskAt: s.lastRiskAt ?? null,
+        history: s.history,
+    }));
+}
+
+async function warmupDoubaoProtocol(context: AccountContext, token: string, logTag: string): Promise<void> {
+    const accountKey = getWarmupAccountKey(context, token);
+    const inflight = inFlightWarmups.get(accountKey);
+    if (inflight) {
+        await inflight;
+        return;
+    }
+
+    const label = getWarmupDisplayLabel(accountKey);
+    const task = (async () => {
+        const startedAt = Date.now();
+        try {
+            const res = await axios.post(
+                "https://www.doubao.com/alice/user/config/pull",
+                { objects: [145], reason: 2 },
+                {
+                    params: {
+                        version_code: DOUBAO_VERSION_CODE,
+                        language: "zh",
+                        device_platform: "web",
+                        doubao_device_platform: "web",
+                        aid: DOUBAO_ASSISTANT_ID,
+                        os: "windows",
+                        real_aid: DOUBAO_ASSISTANT_ID,
+                        pkg_type: "release_version",
+                        device_id: context.deviceId,
+                        pc_version: DOUBAO_PC_VERSION,
+                        doubao_pc_version: DOUBAO_PC_VERSION,
+                        web_id: context.webId,
+                        tea_uuid: context.webId,
+                        region: "CN",
+                        sys_region: "CN",
+                        samantha_web: 1,
+                        web_platform: "browser",
+                        "use-olympus-account": 1,
+                        web_tab_id: util.uuid(),
+                    },
+                    headers: {
+                        ...DOUBAO_FAKE_HEADERS,
+                        Accept: "application/json, text/plain, */*",
+                        "agw-js-conv": "str",
+                        Cookie: `sessionid=${token}`,
+                    },
+                    timeout: 8000,
+                    validateStatus: () => true,
+                }
+            );
+            const state = getOrCreateWarmupState(accountKey);
+            state.warmedAt = Date.now();
+            state.requestCount = 0;
+            logger.info(
+                `[Doubao Warmup] 账号 [${label}] 协议预热完成 (status=${res.status}, +${Date.now() - startedAt}ms, /alice/user/config/pull)`
+            );
+        } catch (err: any) {
+            const state = getOrCreateWarmupState(accountKey);
+            state.warmedAt = Date.now();
+            state.requestCount = 0;
+            logger.warn(
+                `[Doubao Warmup] 账号 [${label}] 协议预热请求异常 (+${Date.now() - startedAt}ms): ${err?.message || err} (tag=${logTag})`
+            );
+        }
+    })();
+
+    inFlightWarmups.set(accountKey, task);
+    try {
+        await task;
+    } finally {
+        inFlightWarmups.delete(accountKey);
+    }
+}
+
+function recordProtocolWarmupRiskHit(accountKey: string, logTag: string): void {
+    const state = protocolWarmupStates.get(accountKey);
+    if (!state || state.warmedAt <= 0) return;
+
+    const riskAt = Date.now();
+    const lifespanSec = Number(((riskAt - state.warmedAt) / 1000).toFixed(1));
+    const requests = state.requestCount;
+    const label = getWarmupDisplayLabel(accountKey);
+
+    state.lastLifespanSec = lifespanSec;
+    state.lastLifespanRequests = requests;
+    state.lastRiskAt = riskAt;
+    state.history.unshift({
+        warmedAt: state.warmedAt,
+        riskAt,
+        lifespanSec,
+        requests,
+    });
+    if (state.history.length > MAX_WARMUP_HISTORY) {
+        state.history = state.history.slice(0, MAX_WARMUP_HISTORY);
+    }
+
+    state.warmedAt = 0;
+    state.requestCount = 0;
+    logger.warn(
+        `[Doubao Warmup] 账号 [${label}] 协议命中风控！本次预热持续 ${lifespanSec}s（约 ${(lifespanSec / 60).toFixed(1)} 分钟），期间共请求 ${requests} 次，已失效预热标记以便下次重新预热 (tag=${logTag})`
+    );
+}
+
 function prepareBrowserRetryRequest(
     baseUrl: string,
     mergedParams: Record<string, any>,
@@ -275,8 +444,20 @@ export async function doubaoRequest(
         return checkDoubaoResult(browserRes as any);
     }
 
+    const accountKey = getWarmupAccountKey(context, token);
+    const shouldProtocolWarmup = !willUseBrowser && !skipBrowserMode && isProtocolWarmupTargetUri(uri);
+    let warmedJustNow = false;
+    if (shouldProtocolWarmup) {
+        const warmupState = getOrCreateWarmupState(accountKey);
+        if (warmupState.warmedAt <= 0) {
+            warmedJustNow = true;
+            await warmupDoubaoProtocol(context, token, logTag);
+        }
+        warmupState.requestCount++;
+    }
+
     const reqStartAt = Date.now();
-    const response = await axios.request(requestConfig);
+    let response = await axios.request(requestConfig);
 
     if (!skipBrowserMode && mode === "auto") {
         if (options.responseType === "stream") {
@@ -286,6 +467,7 @@ export async function doubaoRequest(
                 response.status
             );
             if (peek.isRiskControl) {
+                if (shouldProtocolWarmup) recordProtocolWarmupRiskHit(accountKey, logTag);
                 const { retryUrl, retryHeaders, retryData } = prepareBrowserRetryRequest(
                     baseUrl,
                     mergedParams,
@@ -308,6 +490,7 @@ export async function doubaoRequest(
             };
         }
         if (isDoubaoRiskControlError(response.data, response.status)) {
+            if (shouldProtocolWarmup) recordProtocolWarmupRiskHit(accountKey, logTag);
             const detail = parseDoubaoRiskControlDetail(response.data, response.status);
             const { retryUrl, retryHeaders, retryData } = prepareBrowserRetryRequest(
                 baseUrl,
@@ -325,6 +508,80 @@ export async function doubaoRequest(
                 responseType: options.responseType,
             });
             return checkDoubaoResult(browserRes as any);
+        }
+    } else if (shouldProtocolWarmup && mode === "protocol") {
+        if (options.responseType === "stream") {
+            const peek = await peekStreamForRiskControl(
+                response.data,
+                String(response.headers?.["content-type"] || ""),
+                response.status
+            );
+            if (peek.isRiskControl) {
+                recordProtocolWarmupRiskHit(accountKey, logTag);
+                if (!warmedJustNow) {
+                    logger.warn(
+                        `[${logTag}] 协议层命中风控 (+${Date.now() - reqStartAt}ms) [${peek.reason}]，正在重新预热并重试 1 次`
+                    );
+                    await warmupDoubaoProtocol(context, token, logTag);
+                    const warmupState = getOrCreateWarmupState(accountKey);
+                    warmupState.requestCount++;
+                    const retryParams = { ...mergedParams, web_tab_id: util.uuid() };
+                    const retryHeaders = {
+                        ...mergedHeaders,
+                        "X-Flow-Trace": `04-${util.uuid()}-${util.uuid().substring(0, 16)}-01`,
+                    };
+                    const retryData = refreshDoubaoReplayFields(options.data);
+                    response = await axios.request({
+                        ...requestConfig,
+                        params: retryParams,
+                        headers: retryHeaders,
+                        data: retryData,
+                    });
+                    const retryPeek = await peekStreamForRiskControl(
+                        response.data,
+                        String(response.headers?.["content-type"] || ""),
+                        response.status
+                    );
+                    if (retryPeek.isRiskControl) {
+                        recordProtocolWarmupRiskHit(accountKey, logTag);
+                    }
+                    return {
+                        ...response,
+                        data: retryPeek.replayStream,
+                    };
+                }
+            }
+            return {
+                ...response,
+                data: peek.replayStream,
+            };
+        }
+        if (isDoubaoRiskControlError(response.data, response.status)) {
+            recordProtocolWarmupRiskHit(accountKey, logTag);
+            if (!warmedJustNow) {
+                const detail = parseDoubaoRiskControlDetail(response.data, response.status);
+                logger.warn(
+                    `[${logTag}] 协议层命中风控 (+${Date.now() - reqStartAt}ms) [${formatRiskControlDetail(detail)}]，正在重新预热并重试 1 次`
+                );
+                await warmupDoubaoProtocol(context, token, logTag);
+                const warmupState = getOrCreateWarmupState(accountKey);
+                warmupState.requestCount++;
+                const retryParams = { ...mergedParams, web_tab_id: util.uuid() };
+                const retryHeaders = {
+                    ...mergedHeaders,
+                    "X-Flow-Trace": `04-${util.uuid()}-${util.uuid().substring(0, 16)}-01`,
+                };
+                const retryData = refreshDoubaoReplayFields(options.data);
+                response = await axios.request({
+                    ...requestConfig,
+                    params: retryParams,
+                    headers: retryHeaders,
+                    data: retryData,
+                });
+                if (isDoubaoRiskControlError(response.data, response.status)) {
+                    recordProtocolWarmupRiskHit(accountKey, logTag);
+                }
+            }
         }
     } else if (options.responseType !== "stream" && isDoubaoRiskControlError(response.data, response.status)) {
         const detail = parseDoubaoRiskControlDetail(response.data, response.status);

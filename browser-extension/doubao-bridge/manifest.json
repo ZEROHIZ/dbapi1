@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Doubao API Bridge",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "零 Playwright / 零 CDP：将本地 Doubao Free API 请求桥接到当前 Chrome 豆包页面 MAIN world 原生 window.fetch() 执行。",
   "permissions": [
     "cookies",

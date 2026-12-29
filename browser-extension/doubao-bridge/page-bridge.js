@@ -9,9 +9,121 @@
 
     const RELAY_SOURCE = "doubao-ext-relay";
     const PAGE_SOURCE = "doubao-ext-page";
+    const DOUBAO_PC_VERSION = "3.51.5";
+
+    let pageWarmedAt = 0;
+    let pageWarmupRequests = 0;
+    let lastPageWarmupInfo = "";
+    let pageWarmupPromise = null;
 
     function postToRelay(msg) {
         window.postMessage({ source: PAGE_SOURCE, ...msg }, "*");
+    }
+
+    function simulatePageInteraction() {
+        try {
+            const target =
+                document.querySelector('textarea, [contenteditable="true"], [role="textbox"]') ||
+                document.body;
+            if (!target) return;
+            const rect = target.getBoundingClientRect ? target.getBoundingClientRect() : { left: 400, top: 400, width: 100, height: 40 };
+            const x = Math.round(rect.left + Math.max(10, (rect.width || 60) / 2));
+            const y = Math.round(rect.top + Math.max(10, (rect.height || 30) / 2));
+            const baseOpts = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y };
+            if (typeof PointerEvent === "function") {
+                target.dispatchEvent(new PointerEvent("pointermove", baseOpts));
+                target.dispatchEvent(new PointerEvent("pointerdown", { ...baseOpts, button: 0, buttons: 1 }));
+                target.dispatchEvent(new PointerEvent("pointerup", { ...baseOpts, button: 0, buttons: 0 }));
+            }
+            target.dispatchEvent(new MouseEvent("mousemove", baseOpts));
+            target.dispatchEvent(new MouseEvent("mousedown", { ...baseOpts, button: 0, buttons: 1 }));
+            target.dispatchEvent(new MouseEvent("mouseup", { ...baseOpts, button: 0, buttons: 0 }));
+            target.dispatchEvent(new MouseEvent("click", { ...baseOpts, button: 0 }));
+            if (typeof target.focus === "function") {
+                target.focus({ preventScroll: true });
+            }
+        } catch {
+            // ignore
+        }
+    }
+
+    async function ensurePageWarmup(meta) {
+        if (pageWarmedAt > 0) {
+            pageWarmupRequests++;
+            return false;
+        }
+        if (pageWarmupPromise) {
+            await pageWarmupPromise;
+            pageWarmupRequests++;
+            return false;
+        }
+
+        pageWarmupPromise = (async () => {
+            simulatePageInteraction();
+            const env = readPageEnv();
+            const webId = (meta && meta.webId) || env.webId || "";
+            const deviceId = (meta && meta.deviceId) || webId;
+            const fp = (meta && meta.fp) || env.fp || "";
+            const msToken = (meta && meta.msToken) || "";
+            const url = new URL("https://www.doubao.com/alice/user/config/pull");
+            url.searchParams.set("version_code", "20800");
+            url.searchParams.set("language", "zh");
+            url.searchParams.set("device_platform", "web");
+            url.searchParams.set("doubao_device_platform", "web");
+            url.searchParams.set("aid", "497858");
+            url.searchParams.set("os", "windows");
+            url.searchParams.set("real_aid", "497858");
+            url.searchParams.set("pkg_type", "release_version");
+            if (deviceId) url.searchParams.set("device_id", deviceId);
+            url.searchParams.set("pc_version", DOUBAO_PC_VERSION);
+            url.searchParams.set("doubao_pc_version", DOUBAO_PC_VERSION);
+            if (webId) {
+                url.searchParams.set("web_id", webId);
+                url.searchParams.set("tea_uuid", webId);
+            }
+            url.searchParams.set("region", "CN");
+            url.searchParams.set("sys_region", "CN");
+            url.searchParams.set("samantha_web", "1");
+            url.searchParams.set("web_platform", "browser");
+            url.searchParams.set("use-olympus-account", "1");
+            url.searchParams.set("web_tab_id", randomUuid());
+            if (fp) url.searchParams.set("fp", fp);
+            if (msToken && msToken.length >= 120) url.searchParams.set("msToken", msToken);
+
+            try {
+                const res = await window.fetch(url.toString(), {
+                    method: "POST",
+                    headers: attachCsrfHeader({
+                        "Content-Type": "application/json",
+                        Accept: "application/json, text/plain, */*",
+                        "agw-js-conv": "str",
+                    }),
+                    body: JSON.stringify({ objects: [145], reason: 2 }),
+                    credentials: "include",
+                });
+                lastPageWarmupInfo = `config/pull HTTP ${res.status}`;
+            } catch (err) {
+                lastPageWarmupInfo = `config/pull 异常: ${err && err.message ? err.message : String(err)}`;
+            }
+            pageWarmedAt = Date.now();
+            pageWarmupRequests = 1;
+        })();
+
+        try {
+            await pageWarmupPromise;
+        } finally {
+            pageWarmupPromise = null;
+        }
+        return true;
+    }
+
+    function resetPageWarmupOnRisk() {
+        if (pageWarmedAt <= 0) return "";
+        const lifespanSec = ((Date.now() - pageWarmedAt) / 1000).toFixed(1);
+        const reqs = pageWarmupRequests;
+        pageWarmedAt = 0;
+        pageWarmupRequests = 0;
+        return `预热持续 ${lifespanSec}s（${reqs} 次请求）后失效，下次将重新预热`;
     }
 
     function readCookieValue(name) {
@@ -64,6 +176,22 @@
         const timer = setTimeout(() => controller.abort(), timeoutMs);
 
         try {
+            if (typeof job.url === "string" && job.url.includes("/chat/completion")) {
+                let meta = {};
+                try {
+                    const u = new URL(job.url);
+                    meta = {
+                        webId: u.searchParams.get("web_id") || "",
+                        deviceId: u.searchParams.get("device_id") || "",
+                        fp: u.searchParams.get("fp") || "",
+                        msToken: u.searchParams.get("msToken") || "",
+                    };
+                } catch {
+                    // ignore
+                }
+                await ensurePageWarmup(meta);
+            }
+
             const res = await window.fetch(job.url, {
                 method: job.method || "GET",
                 headers,
@@ -96,12 +224,23 @@
 
             const reader = res.body.getReader();
             const decoder = new TextDecoder("utf-8");
+            let headBuf = "";
+            let riskChecked = false;
             while (true) {
                 const { done, value } = await reader.read();
                 if (done) break;
                 if (value && value.byteLength > 0) {
                     const chunk = decoder.decode(value, { stream: true });
                     if (chunk) {
+                        if (!riskChecked && typeof job.url === "string" && job.url.includes("/chat/completion")) {
+                            headBuf += chunk;
+                            if (headBuf.includes("710022004") || headBuf.includes("shark_admin")) {
+                                riskChecked = true;
+                                resetPageWarmupOnRisk();
+                            } else if (headBuf.includes("SSE_ACK") || headBuf.length > 4096) {
+                                riskChecked = true;
+                            }
+                        }
                         postToRelay({ type: "DOUBAO_EXT_CHUNK", requestId, chunk });
                     }
                 }
@@ -143,6 +282,8 @@
             return;
         }
 
+        const warmedNow = await ensurePageWarmup({ webId, deviceId, fp, msToken });
+
         const nowMs = Date.now();
         const localConvId = `local_${nowMs}${Math.floor(Math.random() * 10000)}`;
         const url = new URL("https://www.doubao.com/chat/completion");
@@ -150,11 +291,11 @@
         if (deviceId) url.searchParams.set("device_id", deviceId);
         url.searchParams.set("device_platform", "web");
         url.searchParams.set("doubao_device_platform", "web");
-        url.searchParams.set("doubao_pc_version", "3.51.0");
+        url.searchParams.set("doubao_pc_version", DOUBAO_PC_VERSION);
         if (fp) url.searchParams.set("fp", fp);
         url.searchParams.set("language", "zh");
         url.searchParams.set("os", "windows");
-        url.searchParams.set("pc_version", "3.51.0");
+        url.searchParams.set("pc_version", DOUBAO_PC_VERSION);
         url.searchParams.set("pkg_type", "release_version");
         url.searchParams.set("real_aid", "497858");
         url.searchParams.set("region", "CN");
@@ -331,18 +472,20 @@
                 if (done) break;
                 buf += decoder.decode(value, { stream: true });
                 if (buf.includes("710022004") || buf.includes("shark_admin")) {
+                    const warmupNote = resetPageWarmupOnRisk();
                     result = {
                         ok: false,
                         status: "RISK_CONTROL_710022004",
-                        detail: "插件原生 fetch() 仍命中 710022004 风控",
+                        detail: `插件原生 fetch() 仍命中 710022004 风控${warmedNow ? `（刚执行预热: ${lastPageWarmupInfo}）` : ""}${warmupNote ? ` | ${warmupNote}` : ""}`,
                     };
                     break;
                 }
                 if (buf.includes("SSE_ACK")) {
+                    const aliveSec = pageWarmedAt > 0 ? ((Date.now() - pageWarmedAt) / 1000).toFixed(1) : "0";
                     result = {
                         ok: true,
                         status: "SSE_ACK_PASSED",
-                        detail: "通过风控校验！原生插件 fetch() 已收到 SSE_ACK",
+                        detail: `通过风控校验！${warmedNow ? `本次已自动预热(${lastPageWarmupInfo})` : `复用预热中(已持续 ${aliveSec}s / 第 ${pageWarmupRequests} 次)`}`,
                     };
                     break;
                 }
