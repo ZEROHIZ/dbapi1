@@ -323,8 +323,8 @@ class DoubaoExtensionBridge {
             oldWaiter.resolve(null);
         }
 
-        const isInitializing = !client.hasBdms || client.msToken.length < 120;
-        const maxWait = isInitializing ? 1000 : 30_000;
+        const isInitializing = !client.sessionId || !client.hasBdms || client.msToken.length < 120;
+        const maxWait = isInitializing ? 1500 : 30_000;
         const safeWaitMs = Math.max(500, Math.min(maxWait, Number(waitMs) || 25_000));
         return await new Promise<{ job: ExtensionFetchJob | null }>((resolve) => {
             const timer = setTimeout(() => {

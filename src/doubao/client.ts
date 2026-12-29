@@ -1,6 +1,6 @@
 /**
  * @file client.ts
- * @description 豆包上游 HTTP 公共客户端，统一管理请求指纹、完整浏览器 Cookie 合并、三档请求模式（protocol / browser / auto）、forceBrowserMode 路由（含浏览器模式下会话删除走原生 fetch）及风控命中自动切换浏览器上下文重试。
+ * @description 豆包上游 HTTP 公共客户端，统一管理请求指纹、协议层干净 sessionid-only 请求（不混入浏览器同步 Cookie/旧 fp/旧 msToken 以避免触发 shark_admin 严检）、三档请求模式（protocol / browser / auto）、forceBrowserMode 路由（含浏览器模式下会话删除走原生 fetch）及风控命中自动切换浏览器/扩展上下文重试。
  */
 
 import crypto from "crypto";
@@ -210,7 +210,7 @@ export async function doubaoRequest(
         device_platform: "web",
         doubao_device_platform: "web",
         doubao_pc_version: DOUBAO_PC_VERSION,
-        fp: context.fp || DOUBAO_DEFAULT_FP,
+        fp: DOUBAO_DEFAULT_FP,
         language: "zh",
         os: "windows",
         pc_version: DOUBAO_PC_VERSION,
@@ -226,13 +226,11 @@ export async function doubaoRequest(
         web_id: context.webId,
         web_platform: "browser",
         web_tab_id: util.uuid(),
-        ...(context.msToken ? { msToken: context.msToken } : {}),
         ...(options.params || {}),
     };
     const mergedHeaders: Record<string, any> = {
         ...DOUBAO_FAKE_HEADERS,
-        ...(context.userAgent ? { "User-Agent": context.userAgent } : {}),
-        Cookie: buildCookieHeader(token, context.browserCookies),
+        Cookie: `sessionid=${token}`,
         "X-Flow-Trace": `04-${util.uuid()}-${util.uuid().substring(0, 16)}-01`,
         ...(options.headers || {}),
     };
@@ -249,11 +247,12 @@ export async function doubaoRequest(
 
     const mode = normalizeDoubaoRequestMode(AccountManager.getSettings().doubaoRequestMode);
     const fullUrl = buildFullUrl(baseUrl, mergedParams);
-    const fpVal = String(mergedParams.fp || context.fp || DOUBAO_DEFAULT_FP);
+    const fpVal = String(mergedParams.fp || DOUBAO_DEFAULT_FP);
     const msTokenVal = String((mergedParams as any).msToken || "");
+    const willUseBrowser = (!skipBrowserMode && mode === "browser") || (!skipBrowserMode && Boolean(forceBrowserMode));
 
     logger.info(
-        `[${logTag}] Mode=${mode}${skipBrowserMode ? "(skipBrowser)" : ""} | URI=${uri} | DeviceID=${context.deviceId} | WebID=${context.webId} | FP=${fpVal.slice(0, 22)}... | Cookies=${(context.browserCookies || []).length} | msToken=${msTokenVal ? `len(${msTokenVal.length})` : "none"}`
+        `[${logTag}] Mode=${mode}${skipBrowserMode ? "(skipBrowser)" : ""} | URI=${uri} | DeviceID=${context.deviceId} | WebID=${context.webId} | FP=${fpVal.slice(0, 22)}... | ${willUseBrowser ? `BrowserCookies=${(context.browserCookies || []).length}` : "Cookies=0(protocol-clean)"} | msToken=${msTokenVal ? `len(${msTokenVal.length})` : "none"}`
     );
     logRequest(
         requestConfig.method || method,

@@ -2130,3 +2130,23 @@ if errorlevel 1 goto :fail
 - 新增服务端 HTTP 长轮询流式桥接 [src/doubao/extension-bridge.ts](file:///d:/daima/doubao-free-api-master/src/doubao/extension-bridge.ts) 与路由 [src/api/routes/extension.ts](file:///d:/daima/doubao-free-api-master/src/api/routes/extension.ts)（`/_ext/*`），按 `sessionid` 精确匹配账号隔离多开，并新增 `waitForClientReady()` / `activeRequests` / `disconnectClientByToken()` 支撑按需启停。
 - [src/lib/browser-profile-manager.ts](file:///d:/daima/doubao-free-api-master/src/lib/browser-profile-manager.ts) 新增 `syncBridgeRuntimeConfig()` 并在 `openProfile()` 自动附带 `--load-extension=.../browser-extension/doubao-bridge`。
 - [src/doubao/browser-service.ts](file:///d:/daima/doubao-free-api-master/src/doubao/browser-service.ts) 升级调度优先级：在线扩展直接复用；绑定持久化档案且非 `headless` 时用干净 `spawn(chrome.exe)` + `--load-extension` 按需拉起（实测 `fingerprint-chromium 144` 可正常加载并生成 Service Worker / `Local Extension Settings`），空闲超时自动 `taskkill /T /F`（Linux/macOS `SIGTERM`）释放内存；仅无绑定档案或 `headless` 回退原有 Playwright 路径。
+
+---
+
+## Bug #73: 协议层混入关联浏览器 Cookie/旧 `fp` 导致秒风控，及 `doubao-bridge` 扩展 Cookie 权限不足导致上线超时
+
+**日期**：2026-12-29
+
+### 问题描述
+1. 同一账号（`611a...0b20`）走纯协议模式时：未关联浏览器的渠道（`Cookies=0` + 默认 `FP`）可直接出图，而关联了浏览器档案的渠道（`Cookies=13` + 浏览器 `FP`）秒触发 `710022004`。
+2. 干净 `spawn` 拉起 `fingerprint-chromium 144` + `doubao-bridge` 扩展后，服务端报错 `等待干净浏览器扩展上线就绪超时`。
+
+### 根本原因
+1. `src/doubao/client.ts` 将浏览器同步的完整 `browserCookies`（`ttwid` / `s_v_web_id` / `odin_tt` 等）、浏览器 `fp` 与旧 `msToken` 直接塞进了无 `a_bogus` 的裸 `axios` 协议请求中，反而触发 `shark_admin` 严格核验。
+2. 实测检查 `doubao-bridge` Service Worker `lastState` 发现扩展已正常加载且 `hasTab=true, hasBdms=true`，但 `sessionMasked="none", msTokenLen=0`——因 `manifest.json` 仅声明 `"https://www.doubao.com/*"` 而缺少 `"https://*.doubao.com/*"` / `"https://doubao.com/*"`，且 `background.js` 仅按 `domain` 查询导致 `chrome.cookies.getAll` 返回空数组。
+
+### 修复方案
+- [src/doubao/client.ts](file:///d:/daima/doubao-free-api-master/src/doubao/client.ts)：纯协议请求改为只发干净 `Cookie: sessionid=<token>` + 默认 `DOUBAO_DEFAULT_FP`（不混入 `browserCookies`、浏览器 `fp`、`userAgent` 或旧 `msToken`）；保留账号与浏览器档案的关联关系，供定时保活续期与浏览器/扩展兜底模式使用。
+- [browser-extension/doubao-bridge/manifest.json](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/manifest.json)：`host_permissions` 补充 `"https://*.doubao.com/*"` 与 `"https://doubao.com/*"`，版本号升至 `1.0.1` 以刷新已缓存的 MV3 Service Worker。
+- [browser-extension/doubao-bridge/background.js](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/background.js)：`readAllDoubaoCookies()` 同时按 `url` 与 `domain` 查询并去重合并，`sessionId` 依次兜底 `sessionid` / `sessionid_ss` / `sid_tt`；存在豆包标签页时即使暂未检测到 `sessionid` 也上报 `/_ext/poll` 以便服务端输出诊断，并给空响应加 `300ms` 防空转延时。
+- [src/doubao/extension-bridge.ts](file:///d:/daima/doubao-free-api-master/src/doubao/extension-bridge.ts)：未带 `sessionId` 的初始化轮询封顶 `1.5s`，且仍严格按 `sessionId === token` 匹配账号防止串号。

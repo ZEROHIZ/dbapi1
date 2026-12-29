@@ -81,18 +81,34 @@ async function findDoubaoTab() {
 }
 
 async function readAllDoubaoCookies() {
-    const [doubaoCookies, bytedanceCookies] = await Promise.all([
+    const [dUrl, dDomain, bUrl, bDomain] = await Promise.all([
+        chrome.cookies.getAll({ url: "https://www.doubao.com/" }).catch(() => []),
         chrome.cookies.getAll({ domain: "doubao.com" }).catch(() => []),
+        chrome.cookies.getAll({ url: "https://mssdk.bytedance.com/" }).catch(() => []),
         chrome.cookies.getAll({ domain: "bytedance.com" }).catch(() => []),
     ]);
-    return { doubaoCookies, bytedanceCookies };
+    const dedupe = (list) => {
+        const map = new Map();
+        for (const c of list || []) {
+            if (!c || !c.name) continue;
+            map.set(`${c.domain || ""}|${c.path || ""}|${c.name}`, c);
+        }
+        return [...map.values()];
+    };
+    return {
+        doubaoCookies: dedupe([...dUrl, ...dDomain]),
+        bytedanceCookies: dedupe([...bUrl, ...bDomain]),
+    };
 }
 
 async function collectLiveEnv() {
     const tab = await findDoubaoTab();
     const { doubaoCookies, bytedanceCookies } = await readAllDoubaoCookies();
 
-    const sessionCookie = doubaoCookies.find((c) => c.name === "sessionid");
+    const sessionCookie =
+        doubaoCookies.find((c) => c.name === "sessionid") ||
+        doubaoCookies.find((c) => c.name === "sessionid_ss") ||
+        doubaoCookies.find((c) => c.name === "sid_tt");
     const fpCookie = doubaoCookies.find((c) => c.name === "s_v_web_id");
     const larkCookie = doubaoCookies.find((c) => c.name === "LARK_SUITE_ACCESS_TOKEN");
     const liveMsCookie = [...doubaoCookies, ...bytedanceCookies].find(
@@ -162,11 +178,14 @@ async function runPollLoop() {
                 hasBdms: env.hasBdms,
             };
 
-            if (!env.tabId || !env.sessionId) {
+            if (!env.tabId) {
                 lastState.connected = false;
-                lastState.lastError = !env.tabId ? "请先打开一个 https://www.doubao.com 标签页" : "未检测到豆包登录态 (sessionid)";
+                lastState.lastError = "请先打开一个 https://www.doubao.com 标签页";
                 await new Promise((r) => setTimeout(r, 800));
                 continue;
+            }
+            if (!env.sessionId) {
+                lastState.lastError = "未检测到豆包登录态 (sessionid)";
             }
 
             pollAbortController = new AbortController();
@@ -193,7 +212,7 @@ async function runPollLoop() {
 
                 const data = await res.json();
                 lastState.connected = true;
-                lastState.lastError = "";
+                if (env.sessionId) lastState.lastError = "";
                 lastState.lastPollAt = Date.now();
 
                 if (data && data.job) {
@@ -211,6 +230,8 @@ async function runPollLoop() {
                             error: "未找到打开的豆包标签页",
                         });
                     }
+                } else {
+                    await new Promise((r) => setTimeout(r, 300));
                 }
             } catch (err) {
                 if (err && err.name === "AbortError") {
