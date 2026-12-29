@@ -2219,3 +2219,23 @@ if errorlevel 1 goto :fail
 - [src/doubao/browser-service.ts](file:///d:/daima/doubao-free-api-master/src/doubao/browser-service.ts)：优先级 0 的 `waitForClientReady()` 增加掉线检测回调，若等待期间旧窗口关闭/断连立即中止并回退优先级 1 按需重拉。
 - [browser-extension/doubao-bridge/page-bridge.js](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/page-bridge.js)：新增 `hasVisibleInputBox()` 校验宽高 `> 0` 且非 `display:none`/`visibility:hidden`，防止隐藏骨架屏误判就绪。
 - [browser-extension/doubao-bridge/background.js](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/background.js)：旧自定义端口回退探测 `${runtimeDefaultUrl}/ping` 增加 `AbortController` + `3000ms` 超时控制。
+
+---
+
+## Bug #77: SSE 无消息控制/错误事件被硬编码误判为「人机验证」并刷屏 837 条、缺少扩展版本号上报
+
+**日期**：2026-12-30
+
+### 问题描述
+1. 生产日志 `1.txt` 中连续 5 次在 `SSE_ACK` 通过校验 1.3 秒后突然抛出 `Error: [请求doubao失败]: 触发频率限制或人机验证`，既无 `710022004` 也无 `detail`，且同一条流继续每秒 ~10 次吐出事件刷出 837 条报错，并误触发 90s 冷却与换号重试。
+2. 所有 5 个在线客户端长期上报 `pageLoaded=false, hasInputBox=false, readyAgeMs=0`，无法从日志直接确认浏览器实际加载的扩展版本。
+
+### 根本原因
+1. `src/doubao/sse.ts` 的 `parseNewSseEvent()` 对任何不带 `error_msg` 的 `STREAM_ERROR` 或非 0 `code` 事件均硬编码文案 `"触发频率限制或人机验证"`，导致调度器误判。
+2. `src/api/controllers/images.ts` 的 `receiveStream()` 与 `createTransStream()` 在 `catch (err)` 分支未置结束标志也未调用 `stream.destroy()`，导致后续分片持续进入 `parser.feed()`。
+3. `browser-extension/doubao-bridge/background.js` 未在 `/_ext/poll` 中上报 `extVersion`。
+
+### 修复方案
+- [src/doubao/sse.ts](file:///d:/daima/doubao-free-api-master/src/doubao/sse.ts) & [tests/unit/sse.test.ts](file:///d:/daima/doubao-free-api-master/tests/unit/sse.test.ts)：无 `errMsg` 时不再硬编码 `"触发频率限制或人机验证"`，改为透出 `${eventName}(code=${errCode}) raw=<截断JSON>`，并补充单元测试覆盖。
+- [src/api/controllers/images.ts](file:///d:/daima/doubao-free-api-master/src/api/controllers/images.ts)：`receiveStream()` 与 `createTransStream()` 的 `catch (err)` 立即置结束标志并调用 `stream.destroy()` 停止继续读取。
+- [browser-extension/doubao-bridge/background.js](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/background.js)、[manifest.json](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/manifest.json)（升至 `1.0.6`）& [src/doubao/extension-bridge.ts](file:///d:/daima/doubao-free-api-master/src/doubao/extension-bridge.ts)：新增上报、记录并打印 `extVersion`。

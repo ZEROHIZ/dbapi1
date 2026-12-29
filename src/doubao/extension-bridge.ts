@@ -1,6 +1,6 @@
 /**
  * @file extension-bridge.ts
- * @description 豆包浏览器扩展 HTTP 长轮询与流式分片桥接器，允许普通 Chrome（零 Playwright、零 CDP）安装 doubao-bridge 插件后直接把匹配账号的 API 请求路由至真实豆包页面 MAIN world 原生 window.fetch() 执行并流式回传 SSE。就绪判定等待页面完整加载、可见输入框渲染并稳定 2.5s（兼容未上报 UI 状态的旧扩展，12s 兜底放行后记忆以免重复阻塞），保活窗口 90s。
+ * @description 豆包浏览器扩展 HTTP 长轮询与流式分片桥接器，允许普通 Chrome（零 Playwright、零 CDP）安装 doubao-bridge 插件后直接把匹配账号的 API 请求路由至真实豆包页面 MAIN world 原生 window.fetch() 执行并流式回传 SSE。就绪判定等待页面完整加载、可见输入框渲染并稳定 2.5s（兼容未上报 UI 状态的旧扩展，12s 兜底放行后记忆以免重复阻塞），记录并输出 extVersion 便于核对浏览器加载的扩展版本，保活窗口 90s。
  */
 
 import crypto from "crypto";
@@ -33,6 +33,7 @@ export interface ExtensionClientMeta {
     hasBdms?: boolean;
     pageLoaded?: boolean;
     hasInputBox?: boolean;
+    extVersion?: string;
     tabUrl?: string;
 }
 
@@ -65,6 +66,7 @@ interface ExtensionClientState {
     connectedAt: number;
     reportsPageState: boolean;
     fallbackReady: boolean;
+    extVersion: string;
     tabUrl: string;
     lastSeen: number;
     lastActivityAt: number;
@@ -259,7 +261,7 @@ class DoubaoExtensionBridge {
         const onlineSummary = [...this.clients.values()]
             .map((c) => {
                 const readyAgeMs = c.inputReadyAt > 0 ? now - c.inputReadyAt : 0;
-                return `${c.clientId}(session=${maskToken(c.sessionId) || "none"}, hasBdms=${c.hasBdms}, pageLoaded=${c.pageLoaded}, hasInputBox=${c.hasInputBox}, readyAgeMs=${readyAgeMs}, webId=${c.webId || "none"}, fp=${c.fp ? `${c.fp.slice(0, 12)}...` : "none"})`;
+                return `${c.clientId}(ext=${c.extVersion || "unknown"}, session=${maskToken(c.sessionId) || "none"}, hasBdms=${c.hasBdms}, pageLoaded=${c.pageLoaded}, hasInputBox=${c.hasInputBox}, readyAgeMs=${readyAgeMs}, webId=${c.webId || "none"}, fp=${c.fp ? `${c.fp.slice(0, 12)}...` : "none"})`;
             })
             .join(", ");
         logger.warn(
@@ -308,6 +310,7 @@ class DoubaoExtensionBridge {
             pageLoaded: c.pageLoaded,
             hasInputBox: c.hasInputBox,
             readyAgeMs: c.inputReadyAt > 0 ? now - c.inputReadyAt : 0,
+            extVersion: c.extVersion || "unknown",
             tabUrl: c.tabUrl,
             online: Boolean(c.waiter) || now - c.lastSeen <= CLIENT_STALE_MS,
             lastSeenAgoMs: now - c.lastSeen,
@@ -338,6 +341,7 @@ class DoubaoExtensionBridge {
                 connectedAt: now,
                 reportsPageState: typeof meta?.pageLoaded === "boolean" || typeof meta?.hasInputBox === "boolean",
                 fallbackReady: false,
+                extVersion: String(meta?.extVersion || "").trim(),
                 tabUrl: String(meta?.tabUrl || "").trim(),
                 lastSeen: now,
                 lastActivityAt: now,
@@ -350,7 +354,7 @@ class DoubaoExtensionBridge {
             }
             this.clients.set(clientId, client);
             logger.info(
-                `[DoubaoExtensionBridge] 插件已连接 client=${clientId} | session=${maskToken(sessionId) || "none"} | deviceId=${client.deviceId || "none"} | pageLoaded=${client.pageLoaded} | hasInputBox=${client.hasInputBox} | msToken=${client.msToken ? `len(${client.msToken.length})` : "none"}`
+                `[DoubaoExtensionBridge] 插件已连接 client=${clientId} | ext=${client.extVersion || "unknown"} | session=${maskToken(sessionId) || "none"} | deviceId=${client.deviceId || "none"} | pageLoaded=${client.pageLoaded} | hasInputBox=${client.hasInputBox} | msToken=${client.msToken ? `len(${client.msToken.length})` : "none"}`
             );
         } else {
             if (sessionId && sessionId !== client.sessionId) {
@@ -375,6 +379,7 @@ class DoubaoExtensionBridge {
                 client.reportsPageState = true;
                 client.hasInputBox = meta.hasInputBox;
             }
+            if (meta?.extVersion) client.extVersion = String(meta.extVersion).trim();
             if (meta?.tabUrl) client.tabUrl = String(meta.tabUrl).trim();
             if (client.reportsPageState && (!client.hasInputBox || !client.pageLoaded)) {
                 client.inputReadyAt = 0;

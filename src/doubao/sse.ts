@@ -1,6 +1,6 @@
 /**
  * @file sse.ts
- * @description 豆包新版 SSE（/chat/completion）事件流纯函数解析器，提供会话 ID 提取、上限提示检测、旧版 2074 (creation_block) 与新版 10084 (rich_media_layout_block) 无水印原图去重提取及统一事件解包。
+ * @description 豆包新版 SSE（/chat/completion）事件流纯函数解析器，提供会话 ID 提取、上限提示检测、旧版 2074 (creation_block) 与新版 10084 (rich_media_layout_block) 无水印原图去重提取及统一事件解包（无消息错误事件原样透出事件名与 JSON 片段，避免误导性文案）。
  */
 
 import _ from "lodash";
@@ -101,15 +101,30 @@ export function parseNewSseEvent(
     const errCode = rawResult?.error_code || rawResult?.code;
     const errMsg = rawResult?.error_msg || rawResult?.message || rawResult?.msg;
     if (eventName === "STREAM_ERROR" || (errCode && errCode !== 0)) {
-        const extra = rawResult && typeof rawResult === "object"
-            ? _.omit(rawResult, ["error_code", "error_msg", "code", "message", "msg"])
-            : {};
-        const extraSuffix = Object.keys(extra).length > 0 ? ` | detail=${JSON.stringify(extra)}` : "";
-        const baseMsg = errMsg ? `${errCode || ""}-${errMsg}` : "触发频率限制或人机验证";
+        if (errMsg) {
+            const extra = rawResult && typeof rawResult === "object"
+                ? _.omit(rawResult, ["error_code", "error_msg", "code", "message", "msg"])
+                : {};
+            const extraSuffix = Object.keys(extra).length > 0 ? ` | detail=${JSON.stringify(extra)}` : "";
+            return {
+                error: {
+                    code: errCode,
+                    message: `${errCode || ""}-${errMsg}${extraSuffix}`,
+                },
+                imageUrls: [],
+            };
+        }
+        const rawPreview = (() => {
+            try {
+                return JSON.stringify(rawResult ?? null).slice(0, 240);
+            } catch {
+                return String(rawResult ?? "");
+            }
+        })();
         return {
             error: {
                 code: errCode,
-                message: `${baseMsg}${extraSuffix}`,
+                message: `${eventName || "SSE_ERR"}(code=${errCode ?? "none"}) raw=${rawPreview}`,
             },
             imageUrls: [],
         };

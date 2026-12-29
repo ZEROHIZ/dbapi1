@@ -261,3 +261,14 @@ test("parseNewSseEvent 兼容新版 3.51.0 block_type 10084 (rich_media_layout_b
     assert.deepEqual(duplicate?.imageUrls, []);
 });
 
+test("parseNewSseEvent 对无 error_msg 的错误事件保留原始事件名、错误码与 JSON 片段", () => {
+    const noMsgStreamErr = parseNewSseEvent("STREAM_ERROR", { error_code: 9999, foo: "bar" });
+    assert.equal(noMsgStreamErr?.error?.code, 9999);
+    assert.match(noMsgStreamErr?.error?.message || "", /^STREAM_ERROR\(code=9999\) raw=\{"error_code":9999,"foo":"bar"\}$/);
+    assert.doesNotMatch(noMsgStreamErr?.error?.message || "", /人机验证/);
+
+    const noMsgNonZeroCode = parseNewSseEvent("UNKNOWN_EVENT", { code: 1001, detail: "check" });
+    assert.equal(noMsgNonZeroCode?.error?.code, 1001);
+    assert.match(noMsgNonZeroCode?.error?.message || "", /^UNKNOWN_EVENT\(code=1001\) raw=\{"code":1001,"detail":"check"\}$/);
+});
+

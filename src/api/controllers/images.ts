@@ -1,6 +1,6 @@
 /**
  * 图像生成控制器 (Image Generation Controller)
- * 核心职责：基于公共豆包客户端/上传器/SSE 解析器与新版生图协议模块（/chat/completion + chat_ability ability_type:3）处理文生图/图生图、参考图上传后并行预热、严格模型白名单校验、画幅比例透传及上游真实模型追踪。
+ * 核心职责：基于公共豆包客户端/上传器/SSE 解析器与新版生图协议模块（/chat/completion + chat_ability ability_type:3）处理文生图/图生图、参考图上传后并行预热、SSE 异常立即截断流、严格模型白名单校验、画幅比例透传及上游真实模型追踪。
  */
 import { PassThrough } from "stream";
 import path from "path";
@@ -666,7 +666,12 @@ async function receiveStream(stream: any, modelName: string = MODEL_NAME): Promi
                     }
                 }
             } catch (err) {
+                if (isEnd) return;
+                isEnd = true;
                 logger.error(err);
+                if (typeof stream?.destroy === "function" && !stream.destroyed) {
+                    stream.destroy();
+                }
                 reject(err);
             }
         });
@@ -908,7 +913,12 @@ function createTransStream(stream: any, context: AccountContext, endCallback?: S
                 emitChunk(text);
             }
         } catch (err) {
+            if (finishing || transStream.closed) return;
+            finishing = true;
             logger.error(err);
+            if (typeof stream?.destroy === "function" && !stream.destroyed) {
+                stream.destroy();
+            }
             finishFailure(err instanceof Error ? err.message : String(err));
         }
     });
