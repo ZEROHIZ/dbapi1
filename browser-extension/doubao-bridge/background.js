@@ -1,6 +1,6 @@
 /**
  * @file background.js
- * @description 扩展后台 Service Worker，负责采集当前 Chrome 豆包登录态（sessionid / LARK_SUITE_ACCESS_TOKEN 真实 web_device_id / s_v_web_id / 全局兜底 msToken）、维持对本地 Doubao Free API 服务的 HTTP 长轮询并将任务分发至豆包标签页执行，同时向弹窗提供状态与一键自测接口。
+ * @description 扩展后台 Service Worker，负责采集当前 Chrome 豆包登录态（sessionid / LARK_SUITE_ACCESS_TOKEN 真实 web_device_id / s_v_web_id / 全局兜底 msToken）与页面/输入框就绪状态、维持对本地 Doubao Free API 服务的 HTTP 长轮询（旧自定义端口连不上时自动回退 runtime-config.json）、将任务分发至豆包标签页执行，同时向弹窗提供状态与一键自测接口。
  */
 
 const DEFAULT_SERVER_URL = "http://127.0.0.1:5566";
@@ -70,7 +70,7 @@ async function getConfig() {
     const defaultUrl = await loadRuntimeDefaultServerUrl();
     const serverUrl = String(stored.customServerUrl || defaultUrl).trim().replace(/\/+$/, "");
     const enabled = stored.enabled !== false;
-    return { serverUrl, enabled, clientId };
+    return { serverUrl, runtimeDefaultUrl: defaultUrl, enabled, clientId };
 }
 
 async function findDoubaoTab() {
@@ -135,6 +135,8 @@ async function collectLiveEnv() {
         fp,
         msToken,
         hasBdms: Boolean(pageEnv?.hasBdms),
+        pageLoaded: Boolean(pageEnv?.pageLoaded),
+        hasInputBox: Boolean(pageEnv?.hasInputBox),
     };
 }
 
@@ -177,6 +179,8 @@ async function runPollLoop() {
                 fp: env.fp ? `${env.fp.slice(0, 18)}...` : "none",
                 msTokenLen: env.msToken ? env.msToken.length : 0,
                 hasBdms: env.hasBdms,
+                pageLoaded: env.pageLoaded,
+                hasInputBox: env.hasInputBox,
             };
 
             if (!env.tabId) {
@@ -202,6 +206,8 @@ async function runPollLoop() {
                         fp: env.fp,
                         msToken: env.msToken,
                         hasBdms: env.hasBdms,
+                        pageLoaded: env.pageLoaded,
+                        hasInputBox: env.hasInputBox,
                         tabUrl: env.tabUrl,
                     }),
                     signal: pollAbortController.signal,
@@ -237,6 +243,19 @@ async function runPollLoop() {
             } catch (err) {
                 if (err && err.name === "AbortError") {
                     continue;
+                }
+                if (cfg.runtimeDefaultUrl && cfg.serverUrl !== cfg.runtimeDefaultUrl) {
+                    try {
+                        const probe = await fetch(`${cfg.runtimeDefaultUrl}/ping`, { method: "GET" });
+                        if (probe.ok) {
+                            await chrome.storage.local.remove("customServerUrl");
+                            lastState.serverUrl = cfg.runtimeDefaultUrl;
+                            lastState.lastError = "";
+                            continue;
+                        }
+                    } catch {
+                        // ignore probe failure
+                    }
                 }
                 lastState.connected = false;
                 lastState.lastError = err && err.message ? err.message : String(err);

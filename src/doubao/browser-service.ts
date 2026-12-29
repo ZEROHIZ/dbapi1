@@ -1,6 +1,6 @@
 /**
  * @file browser-service.ts
- * @description 豆包浏览器请求服务：优先级 0 复用已在线的 Chrome 扩展 doubao-bridge；优先级 1 针对绑定持久化档案且非 headless 模式，按【打开浏览器】同款干净 spawn(chrome.exe) + --load-extension 按需拉起（零 Playwright、零 CDP、空闲自动结束进程）；支持异步等待进程彻底退出以避免 SingletonLock 撞锁并复用存活进程；仅纯 sessionid 无绑定档案或 headless 模式才回退原有 Playwright 路径。
+ * @description 豆包浏览器请求服务：优先级 0 复用已在线的 Chrome 扩展 doubao-bridge（等待页面与输入框就绪稳定）；优先级 1 针对绑定持久化档案且非 headless 模式，按【打开浏览器】同款干净 spawn(chrome.exe) + --load-extension 按需拉起（零 Playwright、零 CDP、空闲自动结束进程）；支持异步等待进程彻底退出后再清理扩展连接以避免幽灵重连与 SingletonLock 撞锁，并防止空闲清理并发重入；仅纯 sessionid 无绑定档案或 headless 模式才回退原有 Playwright 路径。
  */
 
 import { spawn, execFile, ChildProcess } from "child_process";
@@ -238,6 +238,7 @@ class DoubaoBrowserService {
     private managedExtProcesses = new Map<string, ManagedExtensionProcess>();
     private managedExtLaunchPromises = new Map<string, Promise<void>>();
     private pendingKillPromises = new Map<string, Promise<void>>();
+    private cleaningIdle = false;
     private idleTimer: NodeJS.Timeout | null = null;
     private sweepInterval: NodeJS.Timeout;
 
@@ -265,12 +266,12 @@ class DoubaoBrowserService {
         if (this.managedExtProcesses.get(proc.key) === proc) {
             this.managedExtProcesses.delete(proc.key);
         }
-        doubaoExtensionBridge.disconnectClientByToken(proc.token);
         if (proc.exited) {
             const existingKill = this.pendingKillPromises.get(proc.key);
             if (existingKill) {
                 await existingKill;
             }
+            doubaoExtensionBridge.disconnectClientByToken(proc.token);
             return;
         }
         proc.exited = true;
@@ -311,6 +312,7 @@ class DoubaoBrowserService {
             if (process.platform === "win32") {
                 await new Promise((resolve) => setTimeout(resolve, 250));
             }
+            doubaoExtensionBridge.disconnectClientByToken(proc.token);
         })();
 
         this.pendingKillPromises.set(proc.key, killPromise);
@@ -1001,7 +1003,12 @@ class DoubaoBrowserService {
         };
 
         // 优先级 0：已在线的 doubao-bridge 扩展（零 Playwright、零 CDP）
+        const pendingKill = this.pendingKillPromises.get(key);
+        if (pendingKill) {
+            await pendingKill;
+        }
         if (doubaoExtensionBridge.hasConnectedClient(context.token)) {
+            await doubaoExtensionBridge.waitForClientReady(context.token, 20_000);
             return await runViaExtension();
         }
 
@@ -1443,36 +1450,42 @@ class DoubaoBrowserService {
     }
 
     public async cleanupIdleSessions(): Promise<void> {
-        const idleMs = await this.getIdleCloseMs();
-        const now = Date.now();
-        for (const proc of [...this.managedExtProcesses.values()]) {
-            const act = doubaoExtensionBridge.getClientActivity(proc.token);
-            const lastActive = Math.max(proc.lastUsed, act.lastActivityAt);
-            if (act.activeRequests === 0 && now - lastActive >= idleMs) {
-                logger.info(
-                    `[DoubaoBrowserService] 空闲超时，自动关闭按需拉起的干净浏览器进程释放内存: ${proc.key} (pid=${proc.pid})`
-                );
-                await this.killManagedProcess(proc);
-            }
-        }
-        for (const session of [...this.sessions.values()]) {
-            if (session.activeRequests === 0 && now - session.lastUsed >= idleMs) {
-                if (session.mode === "cdp") {
-                    logger.info(`[DoubaoBrowserService] 断开空闲 CDP 连接 (保留用户浏览器窗口): ${session.key}`);
-                } else {
-                    logger.info(`[DoubaoBrowserService] 清理空闲浏览器上下文 (${session.mode}): ${session.key}`);
+        if (this.cleaningIdle) return;
+        this.cleaningIdle = true;
+        try {
+            const idleMs = await this.getIdleCloseMs();
+            const now = Date.now();
+            for (const proc of [...this.managedExtProcesses.values()]) {
+                const act = doubaoExtensionBridge.getClientActivity(proc.token);
+                const lastActive = Math.max(proc.lastUsed, act.lastActivityAt);
+                if (act.activeRequests === 0 && now - lastActive >= idleMs) {
+                    logger.info(
+                        `[DoubaoBrowserService] 空闲超时，自动关闭按需拉起的干净浏览器进程释放内存: ${proc.key} (pid=${proc.pid})`
+                    );
+                    await this.killManagedProcess(proc);
                 }
-                await this.closeSession(session);
             }
-        }
-        if (this.sessions.size === 0 && this.contextInitPromises.size === 0 && this.browser && !this.launchPromise) {
-            const browserToClose = this.browser;
-            this.browser = null;
-            this.currentWindowMode = null;
-            logger.info("[DoubaoBrowserService] 无活跃请求，自动关闭 Chromium 进程释放内存");
-            await browserToClose.close().catch((err: any) => {
-                logger.warn(`[DoubaoBrowserService] 关闭 Chromium 进程失败: ${err?.message || err}`);
-            });
+            for (const session of [...this.sessions.values()]) {
+                if (session.activeRequests === 0 && now - session.lastUsed >= idleMs) {
+                    if (session.mode === "cdp") {
+                        logger.info(`[DoubaoBrowserService] 断开空闲 CDP 连接 (保留用户浏览器窗口): ${session.key}`);
+                    } else {
+                        logger.info(`[DoubaoBrowserService] 清理空闲浏览器上下文 (${session.mode}): ${session.key}`);
+                    }
+                    await this.closeSession(session);
+                }
+            }
+            if (this.sessions.size === 0 && this.contextInitPromises.size === 0 && this.browser && !this.launchPromise) {
+                const browserToClose = this.browser;
+                this.browser = null;
+                this.currentWindowMode = null;
+                logger.info("[DoubaoBrowserService] 无活跃请求，自动关闭 Chromium 进程释放内存");
+                await browserToClose.close().catch((err: any) => {
+                    logger.warn(`[DoubaoBrowserService] 关闭 Chromium 进程失败: ${err?.message || err}`);
+                });
+            }
+        } finally {
+            this.cleaningIdle = false;
         }
     }
 }

@@ -2192,3 +2192,24 @@ if errorlevel 1 goto :fail
 - [browser-extension/doubao-bridge/content-relay.js](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/content-relay.js)、[background.js](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/background.js)、[page-bridge.js](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/page-bridge.js)、[manifest.json](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/manifest.json)（升至 `1.0.3`）：心跳缩至 `10s`；`readAllDoubaoCookies()` 补充全局 `name: "msToken"` 兜底读取；`ensurePageWarmup()` 增加 `600ms` 缓冲间隔；`handleFetchJob()` 对服务端显式 `/alice/user/config/pull` 同步更新 `pageWarmedAt` 避免重复预热。
 - [src/doubao/uploader.ts](file:///d:/daima/doubao-free-api-master/src/doubao/uploader.ts)：`/alice/resource/prepare_upload` 加上 `skipBrowserMode: true` 走干净协议直连。
 - [src/doubao/client.ts](file:///d:/daima/doubao-free-api-master/src/doubao/client.ts) & [src/api/controllers/images.ts](file:///d:/daima/doubao-free-api-master/src/api/controllers/images.ts)：新增导出 `warmupDoubaoSession()`（`browser` 模式走浏览器/扩展上下文，其余走协议预热）；参考图就绪后并行执行 `warmupDoubaoSession()` 与延时等待，并调用 `doubaoBrowserService.touchAccountActivity(context)`。
+
+---
+
+## Bug #76: 扩展冷启动仅 +2.5s 抢跑引发 710022004、`killManagedProcess` 幽灵重连与旧端口残留
+
+**日期**：2026-12-30
+
+### 问题描述
+1. 生产日志 `1.txt` 显示按需拉起浏览器 + 扩展后约 `+2.5s` 立即发送 `/chat/completion`，多个账号连续命中 `710022004`；但对照实验证实：对同一账号（`175`）手动打开浏览器、**不点击网页也不点击插件自测**、仅等待豆包输入框完全加载（约 8 秒）后单发同一段 300 字 Prompt 即可直接通过。
+2. 空闲关闭进程时出现“自动关闭后 300ms 又打印插件已连接”及 `cleanupIdleSessions` 并发重复打印关闭同一 PID（`67004`）。
+3. 账号 `176`（`profile-dbbu38vm5w`）在 `23:46` 连续两次等待上线超时且未出现在在线列表，排查可能为旧自定义端口（如 `customServerUrl` 缓存 `5566`）未回退到 `runtime-config.json` 当前端口（`7000`）。
+
+### 根本原因
+1. `src/doubao/extension-bridge.ts` 原 `isClientReady()` 仅校验 `sessionId && hasBdms && (webId || fp)`；因 `webId` 位于 `localStorage`、`fp` 位于 Cookie，页面刚打开 `bdms` 刚声明但 SPA 与输入框尚未渲染完成时就被放行抢跑。
+2. `src/doubao/browser-service.ts` 在 `taskkill` 之前先调用 `disconnectClientByToken()` 唤醒挂起的 `/_ext/poll`，导致进程退出前插件抢发一次幽灵重连；且 `cleanupIdleSessions()` 缺少并发互斥锁。
+3. `browser-extension/doubao-bridge/background.js` 对 `chrome.storage.local` 内的 `customServerUrl` 无失联回退探测机制。
+
+### 修复方案
+- [browser-extension/doubao-bridge/page-bridge.js](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/page-bridge.js)、[background.js](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/background.js)、[manifest.json](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/manifest.json)（升至 `1.0.4`）：`readPageEnv()` 与 `/_ext/poll` 新增上报 `pageLoaded`（`document.readyState === "complete"`）与 `hasInputBox`（输入框 DOM 是否已渲染）；当 `customServerUrl` 连接失败且与 `runtime-config.json` 不一致时自动探测 `${runtimeDefaultUrl}/ping`，可达则清除旧 `customServerUrl` 并立即重连。
+- [src/doubao/extension-bridge.ts](file:///d:/daima/doubao-free-api-master/src/doubao/extension-bridge.ts)：新增 `PAGE_SETTLE_MS = 2_500`、`hasBaseReady()`、`isPageUiReady()` 与 `inputReadyAt`；就绪判定改为页面加载完成、输入框已渲染且稳定满 2.5s（已打开的窗口复用时 0ms 放行，12s 兜底防改版死等）；状态与超时日志补充 `pageLoaded` / `hasInputBox` / `readyAgeMs`。
+- [src/doubao/browser-service.ts](file:///d:/daima/doubao-free-api-master/src/doubao/browser-service.ts)：`killManagedProcess()` 改为等待 `taskkill` 与子进程退出（及 Windows 250ms 缓冲）后再调用 `disconnectClientByToken()`；`request()` 优先级 0 入口先等 `pendingKillPromises` 再 `waitForClientReady(token, 20_000)`；新增 `cleaningIdle` 防止 `cleanupIdleSessions()` 并发重入。
