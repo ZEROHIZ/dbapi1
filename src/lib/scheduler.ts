@@ -1,6 +1,6 @@
 /**
  * @file scheduler.ts
- * @description 纯逻辑调度与限流辅助工具，提供 LRU+加权账号选择、人机风控验证错误识别（710022004/shark_admin/verify）、上游限流识别与退避计算、以及模型列表去重与差异对比。
+ * @description 纯逻辑调度与限流辅助工具，提供 LRU+加权账号选择、上游限流与风控错误识别（710022004/shark_admin/verify/429）与退避计算、以及模型列表去重与差异对比。
  */
 
 export interface SchedulableAccount {
@@ -53,10 +53,13 @@ export function diffModelLists(
 }
 
 /**
- * 识别是否为需要人工过验证的人机风控错误（710022004 / shark_admin / verify）
+ * 识别是否为上游频率限制或风控错误（如 710022004 / shark_admin / verify / rate limited / HTTP 429）
  */
-export function isCaptchaRiskError(err: any): boolean {
+export function isRateLimitError(err: any): boolean {
     if (!err) return false;
+    const status = err?.errcode || err?.status || err?.statusCode || err?.response?.status;
+    if (status === 429) return true;
+
     const text = [err?.message, err?.msg, String(err)].filter(Boolean).join(" ").toLowerCase();
     return (
         text.includes("710022004") ||
@@ -65,21 +68,7 @@ export function isCaptchaRiskError(err: any): boolean {
         text.includes("doubao_message_web") ||
         text.includes("semantic_reasoning") ||
         text.includes('"type":"verify"') ||
-        text.includes('\\"type\\":\\"verify\\"')
-    );
-}
-
-/**
- * 识别是否为上游频率限制或人机风控错误（如 710022004 / rate limited / HTTP 429）
- */
-export function isRateLimitError(err: any): boolean {
-    if (!err) return false;
-    if (isCaptchaRiskError(err)) return true;
-    const status = err?.errcode || err?.status || err?.statusCode || err?.response?.status;
-    if (status === 429) return true;
-
-    const text = [err?.message, err?.msg, String(err)].filter(Boolean).join(" ").toLowerCase();
-    return (
+        text.includes('\\"type\\":\\"verify\\"') ||
         text.includes("rate limited") ||
         text.includes("rate_limited") ||
         text.includes("too many requests") ||

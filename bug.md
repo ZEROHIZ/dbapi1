@@ -2169,3 +2169,26 @@ if errorlevel 1 goto :fail
   - 纯协议模式发送 `/chat/completion` 前按账号仅预热一次 `POST /alice/user/config/pull`（并发去重）；
   - 命中风控时日志输出本次预热持续秒数/分钟数及期间请求次数，写入历史记录（每账号保留最近 20 条）；在 `protocol` 模式下若非当次刚预热则自动重预热并重试 1 次。
 - [src/api/routes/extension.ts](file:///d:/daima/doubao-free-api-master/src/api/routes/extension.ts)：`GET /_ext/status` 增加 `protocolWarmups` 字段供随时查看各账号预热持续时间与历史记录。
+
+---
+
+## Bug #75: 扩展冷启动硬等 `msToken` 16s、`killManagedProcess` 异步强杀 7ms 撞锁及参考图上传后缺少预热
+
+**日期**：2026-12-29
+
+### 问题描述
+1. 按需拉起浏览器 + 扩展时，即便 `hasBdms` 与 `sessionid` 已就绪，仍被卡在 `+16187ms` 才放行请求，且未采到 `msToken` 时一直停在 `1.5s` 短轮询。
+2. 首次启动超时后仅过 `7ms`，下一次请求再次拉起同一档案报错 `该账号绑定浏览器档案可能已被未加载插件的旧窗口占用`；存活进程也缺乏稳健复用与保活缓冲。
+3. 上传参考图时的 `/alice/resource/prepare_upload` 未走纯协议，提前拉起浏览器；且在参考图就绪后 `20000ms` 等待期间既未保活也未提前触发 `config/pull` 预热，导致真正发送 `/chat/completion` 时才 0ms 紧贴预热。
+
+### 根本原因
+1. `src/doubao/extension-bridge.ts` 的 `waitForClientReady()` 与 `poll()` 均硬依赖 `msToken.length >= 120`；实际上扩展走页面 `MAIN world` 原生 `window.fetch()` 时 `bdms` 会自动注入 `msToken`/`a_bogus`，无需硬等 16 秒；同时 `CLIENT_STALE_MS`（45s）与心跳（15s）对长等待偏紧。
+2. `src/doubao/browser-service.ts` 的 `killManagedProcess()` 调用 `execFile("taskkill", ...)` 后未等待进程真正退出即返回，导致 `managedExtLaunchPromises` 提前释放，7ms 后新进程与未退尽的旧进程撞 `SingletonLock`。
+3. `src/doubao/uploader.ts` 的 `acquireUploadAuth()` 缺少 `skipBrowserMode: true`，且 `src/api/controllers/images.ts` 的 `waitBeforeImageGenerationIfNeeded()` 未并行执行 `config/pull` 预热与活跃度刷新。
+
+### 修复方案
+- [src/doubao/extension-bridge.ts](file:///d:/daima/doubao-free-api-master/src/doubao/extension-bridge.ts)：`CLIENT_STALE_MS` 放宽至 `90_000`；新增 `isClientReady()`（仅要求 `sessionId && hasBdms && (webId || fp)`，不再硬等 `msToken`），4s 兜底并补充超时在线客户端诊断日志；新增 `touchClientActivity()`；`poll()` 在 `sessionId` 变化时记录日志并按 `isClientReady()` 切换长轮询；请求日志补充 `fp`。
+- [src/doubao/browser-service.ts](file:///d:/daima/doubao-free-api-master/src/doubao/browser-service.ts)：`killManagedProcess()` 改为 `async` 并通过 `pendingKillPromises` 等待 `taskkill` 与子进程退出（上限 3s，Windows 额外 250ms 释放文件锁）；`ensureCleanExtensionProcess()` 先等待同账号旧强杀完成，存活进程直接复用并刷新 `lastUsed`；新增 `touchAccountActivity()`；`cleanupIdleSessions()` 与异常分支均 `await killManagedProcess()`。
+- [browser-extension/doubao-bridge/content-relay.js](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/content-relay.js)、[background.js](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/background.js)、[page-bridge.js](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/page-bridge.js)、[manifest.json](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/manifest.json)（升至 `1.0.3`）：心跳缩至 `10s`；`readAllDoubaoCookies()` 补充全局 `name: "msToken"` 兜底读取；`ensurePageWarmup()` 增加 `600ms` 缓冲间隔；`handleFetchJob()` 对服务端显式 `/alice/user/config/pull` 同步更新 `pageWarmedAt` 避免重复预热。
+- [src/doubao/uploader.ts](file:///d:/daima/doubao-free-api-master/src/doubao/uploader.ts)：`/alice/resource/prepare_upload` 加上 `skipBrowserMode: true` 走干净协议直连。
+- [src/doubao/client.ts](file:///d:/daima/doubao-free-api-master/src/doubao/client.ts) & [src/api/controllers/images.ts](file:///d:/daima/doubao-free-api-master/src/api/controllers/images.ts)：新增导出 `warmupDoubaoSession()`（`browser` 模式走浏览器/扩展上下文，其余走协议预热）；参考图就绪后并行执行 `warmupDoubaoSession()` 与延时等待，并调用 `doubaoBrowserService.touchAccountActivity(context)`。

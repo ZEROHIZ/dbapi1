@@ -1,6 +1,6 @@
 /**
  * @file extension-bridge.ts
- * @description 豆包浏览器扩展 HTTP 长轮询与流式分片桥接器，允许普通 Chrome（零 Playwright、零 CDP）安装 doubao-bridge 插件后直接把匹配账号的 API 请求路由至真实豆包页面 MAIN world 原生 window.fetch() 执行并流式回传 SSE。
+ * @description 豆包浏览器扩展 HTTP 长轮询与流式分片桥接器，允许普通 Chrome（零 Playwright、零 CDP）安装 doubao-bridge 插件后直接把匹配账号的 API 请求路由至真实豆包页面 MAIN world 原生 window.fetch() 执行并流式回传 SSE。就绪判定不再硬等 msToken（交由 bdms 自动注入），并放宽保活窗口至 90s。
  */
 
 import crypto from "crypto";
@@ -14,7 +14,7 @@ import {
     parseDoubaoRiskControlDetail,
 } from "@/doubao/risk-control.ts";
 
-const CLIENT_STALE_MS = 45_000;
+const CLIENT_STALE_MS = 90_000;
 const ALLOWED_EXTENSION_HEADERS = new Set([
     "content-type",
     "accept",
@@ -141,14 +141,26 @@ class DoubaoExtensionBridge {
     private pendingRequests = new Map<string, PendingExtensionRequest>();
     private readyWaiters = new Set<{ token: string; resolve: () => void }>();
 
+    private isClientReady(client: ExtensionClientState): boolean {
+        return Boolean(client.sessionId && client.hasBdms && (client.webId || client.fp));
+    }
+
     private notifyReadyWaiters(client: ExtensionClientState) {
-        if (!client.sessionId || !client.hasBdms || client.msToken.length < 120) return;
+        if (!this.isClientReady(client)) return;
         for (const waiter of [...this.readyWaiters]) {
             if (waiter.token === client.sessionId) {
                 this.readyWaiters.delete(waiter);
                 waiter.resolve();
             }
         }
+    }
+
+    public touchClientActivity(token?: string): void {
+        const client = this.findClientByToken(token);
+        if (!client) return;
+        const now = Date.now();
+        client.lastActivityAt = now;
+        client.lastSeen = now;
     }
 
     private finishPending(pending: PendingExtensionRequest) {
@@ -198,13 +210,11 @@ class DoubaoExtensionBridge {
                 throw new Error(abortReason);
             }
             const client = this.findClientByToken(token);
-            if (client && client.hasBdms) {
-                if (client.msToken.length >= 120) {
-                    return;
-                }
-                if (Date.now() - startedAt >= 16_000) {
-                    return;
-                }
+            if (client && this.isClientReady(client)) {
+                return;
+            }
+            if (client && client.hasBdms && Date.now() - startedAt >= 4_000) {
+                return;
             }
             await new Promise<void>((resolve) => {
                 const waiter = {
@@ -221,6 +231,16 @@ class DoubaoExtensionBridge {
                 this.readyWaiters.add(waiter);
             });
         }
+        this.pruneStaleClients();
+        const onlineSummary = [...this.clients.values()]
+            .map(
+                (c) =>
+                    `${c.clientId}(session=${maskToken(c.sessionId) || "none"}, hasBdms=${c.hasBdms}, webId=${c.webId || "none"}, fp=${c.fp ? `${c.fp.slice(0, 12)}...` : "none"})`
+            )
+            .join(", ");
+        logger.warn(
+            `[DoubaoExtensionBridge] 等待目标账号 [${maskToken(token) || "none"}] 扩展就绪超时 (${timeoutMs}ms)，当前在线客户端: ${onlineSummary || "无"}`
+        );
         throw new Error("[DoubaoExtensionBridge] 等待干净浏览器扩展上线就绪超时（请确认档案未开启旧窗口且网络正常）");
     }
 
@@ -297,7 +317,12 @@ class DoubaoExtensionBridge {
                 `[DoubaoExtensionBridge] 插件已连接 client=${clientId} | session=${maskToken(sessionId) || "none"} | deviceId=${client.deviceId || "none"} | msToken=${client.msToken ? `len(${client.msToken.length})` : "none"}`
             );
         } else {
-            client.sessionId = sessionId || client.sessionId;
+            if (sessionId && sessionId !== client.sessionId) {
+                logger.info(
+                    `[DoubaoExtensionBridge] 插件会话已更新 client=${clientId} | ${maskToken(client.sessionId) || "none"} -> ${maskToken(sessionId)}`
+                );
+                client.sessionId = sessionId;
+            }
             if (meta?.deviceId) client.deviceId = String(meta.deviceId).trim();
             if (meta?.webId) client.webId = String(meta.webId).trim();
             if (meta?.fp) client.fp = String(meta.fp).trim();
@@ -323,7 +348,7 @@ class DoubaoExtensionBridge {
             oldWaiter.resolve(null);
         }
 
-        const isInitializing = !client.sessionId || !client.hasBdms || client.msToken.length < 120;
+        const isInitializing = !this.isClientReady(client);
         const maxWait = isInitializing ? 1500 : 30_000;
         const safeWaitMs = Math.max(500, Math.min(maxWait, Number(waitMs) || 25_000));
         return await new Promise<{ job: ExtensionFetchJob | null }>((resolve) => {
@@ -418,7 +443,7 @@ class DoubaoExtensionBridge {
         })();
 
         logger.info(
-            `[DoubaoExtensionBridge] 发起插件请求 ${upperMethod} ${pathname} (client=${client.clientId}, msToken=${msTokenLen > 0 ? `len(${msTokenLen})` : "auto(bdms)"}, deviceId=${finalDeviceId})`
+            `[DoubaoExtensionBridge] 发起插件请求 ${upperMethod} ${pathname} (client=${client.clientId}, msToken=${msTokenLen > 0 ? `len(${msTokenLen})` : "auto(bdms)"}, deviceId=${finalDeviceId}, fp=${client.fp ? `${client.fp.slice(0, 18)}...` : "none"})`
         );
 
         const job: ExtensionFetchJob = {

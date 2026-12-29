@@ -1,6 +1,6 @@
 /**
  * @file content-relay.js
- * @description 豆包页面隔离世界内容脚本，负责在 background service worker 与 MAIN world 的 page-bridge.js 之间双向转发消息，并定时发送轻量心跳保持 service worker 在线。
+ * @description 豆包页面隔离世界内容脚本，负责在 background service worker 与 MAIN world 的 page-bridge.js 之间双向转发消息，并每 10 秒发送轻量心跳保持 service worker 在线。
  */
 
 (() => {
@@ -68,6 +68,6 @@
     // 轻量保活心跳，防止 MV3 service worker 在豆包页打开期间休眠
     setInterval(() => {
         chrome.runtime.sendMessage({ type: "DOUBAO_EXT_PING" }).catch(() => {});
-    }, 15000);
+    }, 10000);
 })();
 

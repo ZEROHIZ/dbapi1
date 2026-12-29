@@ -31,8 +31,7 @@ const SETTINGS_FILE = path.join(DATA_DIR, "settings.json");
 export enum AccountStatus {
   IDLE = "idle",
   BUSY = "busy",
-  COOLDOWN = "cooldown",
-  CAPTCHA = "captcha"
+  COOLDOWN = "cooldown"
 }
 
 export type AccountType = "doubao" | "openai" | "jimeng" | "miaoxiang" | string;
@@ -141,9 +140,6 @@ export interface Account {
   lastUsed?: number;
   cooldownUntil?: number;   // 状态码策略导致的长冷却
   cooldownReason?: string;
-  needsCaptcha?: boolean;   // 触发 710022004 人机风控验证，暂停调度直至验证/解除
-  captchaTriggeredAt?: number;
-  captchaReason?: string;
 
   // 健康检查
   lastHealthCheck?: number;
@@ -501,9 +497,6 @@ class AccountManager extends EventEmitter {
             usageVideo: s.usageVideo || 0,
             usageMusic: s.usageMusic || 0,
             exhaustedToday: s.exhaustedToday && typeof s.exhaustedToday === "object" ? { ...s.exhaustedToday } : {},
-            needsCaptcha: Boolean(s.needsCaptcha),
-            captchaTriggeredAt: Number(s.captchaTriggeredAt || 0),
-            captchaReason: String(s.captchaReason || ""),
             totalUsage: s.totalUsage || 0
           });
         });
@@ -559,10 +552,7 @@ class AccountManager extends EventEmitter {
           totalPromptTokens: a.totalPromptTokens,
           totalCompletionTokens: a.totalCompletionTokens,
           cooldownUntil: a.cooldownUntil,
-          cooldownReason: a.cooldownReason,
-          needsCaptcha: Boolean(a.needsCaptcha),
-          captchaTriggeredAt: a.captchaTriggeredAt || 0,
-          captchaReason: a.captchaReason || ""
+          cooldownReason: a.cooldownReason
         }));
 
         this.saveQueue = this.saveQueue.then(async () => {
@@ -753,7 +743,7 @@ class AccountManager extends EventEmitter {
       return 999999;
     }
     const availableCount = this.accounts.filter(
-      a => this.isAccountSupportingModel(a, type, modelId) && !a.needsCaptcha && !this.isAccountTypeExhausted(a, type)
+      a => this.isAccountSupportingModel(a, type, modelId) && !this.isAccountTypeExhausted(a, type)
     ).length;
     return availableCount > 0 ? availableCount * 999999 : 0;
   }
@@ -769,9 +759,6 @@ class AccountManager extends EventEmitter {
     for (const a of this.accounts) {
       if (excludeAccountIds && excludeAccountIds.has(a.id)) continue;
       if (!this.isAccountSupportingModel(a, type, modelId)) continue;
-
-      // 触发 710022004 人机风控验证的账号暂停调度，等待手动验证并解除风控
-      if (a.needsCaptcha) continue;
 
       // 仅在账号已触发上游当日上限标记时停止调度
       if (this.isAccountTypeExhausted(a, type)) continue;
@@ -803,15 +790,8 @@ class AccountManager extends EventEmitter {
         );
       }
 
-      const nonCaptchaCandidates = capableAccounts.filter(a => !a.needsCaptcha);
-      if (nonCaptchaCandidates.length === 0) {
-        return reject(
-          new APIException([-429, "所有支持 [" + type + (modelId ? ":" + modelId : "") + "] 的账号均已触发人机风控验证，请先完成验证后解除风控"])
-        );
-      }
-
       if (excludeAccountIds && excludeAccountIds.size > 0) {
-        const remainingCandidates = nonCaptchaCandidates.filter(a => !excludeAccountIds.has(a.id));
+        const remainingCandidates = capableAccounts.filter(a => !excludeAccountIds.has(a.id));
         if (remainingCandidates.length === 0) {
           return reject(
             new APIException([-429, "所有支持 [" + type + (modelId ? ":" + modelId : "") + "] 的账号均已在本轮重试中失败"])
@@ -849,36 +829,6 @@ class AccountManager extends EventEmitter {
     if (typeof timer.unref === "function") {
       timer.unref();
     }
-  }
-
-  /**
-   * 为触发上游 710022004 人机验证的账号标记 needsCaptcha，暂停调度直至手动完成验证并解除风控
-   */
-  public async markAccountNeedsCaptcha(accountId: string, reason: string = "710022004-rate limited") {
-    const account = this.accounts.find(a => a.id === accountId);
-    if (!account) return;
-    account.needsCaptcha = true;
-    account.captchaTriggeredAt = Date.now();
-    account.captchaReason = reason;
-    logger.warn(`[AccountManager] 账号 [${account.name}${account.remark ? ` (${account.remark})` : ""}] 触发人机风控验证，已标记为「需验证」并暂停调度: ${reason}`);
-    await this.saveAccounts();
-  }
-
-  /**
-   * 解除账号的人机风控验证状态并重新加入调度池
-   */
-  public async resetAccountCaptcha(accountId: string): Promise<Account | null> {
-    const account = this.accounts.find(a => a.id === accountId);
-    if (!account) return null;
-    account.needsCaptcha = false;
-    account.captchaTriggeredAt = 0;
-    account.captchaReason = "";
-    account.cooldownUntil = 0;
-    account.cooldownReason = "";
-    logger.info(`[AccountManager] 账号 [${account.name}${account.remark ? ` (${account.remark})` : ""}] 已解除风控验证状态，重新加入调度池`);
-    await this.saveAccounts();
-    this.processQueue();
-    return account;
   }
 
   /**
@@ -972,9 +922,6 @@ class AccountManager extends EventEmitter {
     if (account.status === AccountStatus.BUSY) {
       return AccountStatus.BUSY;
     }
-    if (account.needsCaptcha) {
-      return AccountStatus.CAPTCHA;
-    }
     if (account.status === AccountStatus.IDLE && account.cooldownUntil && account.cooldownUntil > now) {
       return AccountStatus.COOLDOWN;
     }
@@ -983,7 +930,7 @@ class AccountManager extends EventEmitter {
 
   public getAccountsData() {
     const now = Date.now();
-    // 为前端补充剩余额度与真实状态（含 needsCaptcha / cooldownUntil）
+    // 为前端补充剩余额度与真实冷却态（含 cooldownUntil 长冷却）
     return this.accounts
       .filter(a => !this.isBrowserManagedAccount(a))
       .map(a => ({
@@ -1141,16 +1088,15 @@ class AccountManager extends EventEmitter {
       totalBrowserAccounts: browserAccounts.length,
       enabledBrowserAccounts: browserAccounts.filter(a => a.enabled).length,
       statusCounts: {
-        idle: statsAccounts.filter(a => a.enabled && !a.needsCaptcha && this.getEffectiveAccountStatus(a, now) === AccountStatus.IDLE).length,
+        idle: statsAccounts.filter(a => a.enabled && this.getEffectiveAccountStatus(a, now) === AccountStatus.IDLE).length,
         busy: statsAccounts.filter(a => this.getEffectiveAccountStatus(a, now) === AccountStatus.BUSY).length,
         cooldown: statsAccounts.filter(a => this.getEffectiveAccountStatus(a, now) === AccountStatus.COOLDOWN).length,
-        captcha: statsAccounts.filter(a => a.enabled && this.getEffectiveAccountStatus(a, now) === AccountStatus.CAPTCHA).length,
       },
       queue: this.queue.length,
-      totalRemainingChat: statsAccounts.some(a => a.enabled && !a.needsCaptcha && !this.isAccountTypeExhausted(a, 'chat')) ? 999999 : 0,
-      totalRemainingImage: statsAccounts.some(a => a.enabled && !a.needsCaptcha && !this.isAccountTypeExhausted(a, 'image')) ? 999999 : 0,
-      totalRemainingVideo: statsAccounts.some(a => a.enabled && !a.needsCaptcha && !this.isAccountTypeExhausted(a, 'video')) ? 999999 : 0,
-      totalRemainingMusic: statsAccounts.some(a => a.enabled && !a.needsCaptcha && !this.isAccountTypeExhausted(a, 'music')) ? 999999 : 0,
+      totalRemainingChat: statsAccounts.some(a => a.enabled && !this.isAccountTypeExhausted(a, 'chat')) ? 999999 : 0,
+      totalRemainingImage: statsAccounts.some(a => a.enabled && !this.isAccountTypeExhausted(a, 'image')) ? 999999 : 0,
+      totalRemainingVideo: statsAccounts.some(a => a.enabled && !this.isAccountTypeExhausted(a, 'video')) ? 999999 : 0,
+      totalRemainingMusic: statsAccounts.some(a => a.enabled && !this.isAccountTypeExhausted(a, 'music')) ? 999999 : 0,
       totalTokens: statsAccounts.reduce((sum, a) => sum + (a.totalPromptTokens || 0) + (a.totalCompletionTokens || 0), 0),
       usage: usage
     };
@@ -1276,10 +1222,7 @@ class AccountManager extends EventEmitter {
         status: AccountStatus.IDLE,
         lastUsed: 0,
         cooldownUntil: 0,
-        cooldownReason: "",
-        needsCaptcha: false,
-        captchaTriggeredAt: 0,
-        captchaReason: ""
+        cooldownReason: ""
       };
 
       this.accounts.push(newAccount);
@@ -1767,7 +1710,6 @@ class AccountManager extends EventEmitter {
         (browserAcc.deviceId && target.deviceId !== browserAcc.deviceId) ||
         (browserAcc.userId && target.userId !== browserAcc.userId) ||
         target.sourceBrowserAccountId !== browserAcc.id ||
-        Boolean(target.needsCaptcha) ||
         cookiesJsonChanged ||
         storageJsonChanged ||
         fingerprintChanged ||
@@ -1793,9 +1735,6 @@ class AccountManager extends EventEmitter {
         if (nextFingerprintSeed) target.browserFingerprintSeed = nextFingerprintSeed;
         target.cooldownUntil = 0;
         target.cooldownReason = "";
-        target.needsCaptcha = false;
-        target.captchaTriggeredAt = 0;
-        target.captchaReason = "";
         updatedCount++;
       }
     }

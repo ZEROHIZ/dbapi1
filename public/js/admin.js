@@ -378,45 +378,6 @@ preloadTemplates().then(() => {
                 }
             };
 
-            const resetAccountCaptcha = async (acc) => {
-                loading.value = true;
-                try {
-                    const res = await fetch(`/admin/accounts/${acc.id}/reset-captcha`, {
-                        method: 'POST',
-                        headers: getHeaders()
-                    });
-                    const data = await res.json();
-                    if (!res.ok) throw new Error(data.msg || '解除风控失败');
-                    await fetchData();
-                    showToast('风控已解除', '已解除该渠道的风控验证状态，重新加入调度池。', 'success');
-                } catch (e) {
-                    showToast('操作失败', e.message, 'error');
-                } finally {
-                    loading.value = false;
-                }
-            };
-
-            const openAccountVerifyBrowser = async (acc) => {
-                if (!acc.sourceBrowserAccountId) {
-                    showToast('提示', '该渠道未关联浏览器档案，请手动前往浏览器处理验证。', 'warning');
-                    return;
-                }
-                loading.value = true;
-                try {
-                    const res = await fetch(`/admin/browser-accounts/${acc.sourceBrowserAccountId}/open`, {
-                        method: 'POST',
-                        headers: getHeaders()
-                    });
-                    const data = await res.json();
-                    if (!res.ok) throw new Error(data.msg || '打开浏览器失败');
-                    showToast('已打开浏览器', '已打开绑定浏览器，请手动完成一次验证后点击“解除风控”。', 'success');
-                } catch (e) {
-                    showToast('操作失败', e.message, 'error');
-                } finally {
-                    loading.value = false;
-                }
-            };
-
             const deleteAccount = async (id) => {
                 if (!confirm("确定要移除该账号吗？")) return;
                 loading.value = true;
@@ -476,13 +437,12 @@ preloadTemplates().then(() => {
                     case 'idle': return 'bg-accent/10 text-accent';
                     case 'busy': return 'bg-primary/10 text-primary';
                     case 'cooldown': return 'bg-warning/10 text-warning';
-                    case 'captcha': return 'bg-rose-500/10 text-rose-500 border border-rose-500/20';
                     default: return 'bg-slate-500/10 text-slate-500';
                 }
             };
 
             const getStatusCn = (status) => {
-                const dict = { idle: '空闲', busy: '繁忙', cooldown: '冷却中', captcha: '需验证' };
+                const dict = { idle: '空闲', busy: '繁忙', cooldown: '冷却中' };
                 return dict[status] || '未知';
             };
 
@@ -2154,7 +2114,7 @@ preloadTemplates().then(() => {
 
                 // 渠道管理 (Accounts)
                 accounts, searchQuery, channelFilter, channelNames, filteredAccounts, newAcc, editingId, modal,
-                openModal, closeModal, submitAccount, toggleAccount, resetAccount, resetAccountCaptcha, openAccountVerifyBrowser, deleteAccount, toggleChannelGroup, deleteChannelGroup,
+                openModal, closeModal, submitAccount, toggleAccount, resetAccount, deleteAccount, toggleChannelGroup, deleteChannelGroup,
                 addSupportedModel: (e) => {
                     const val = e.target.value;
                     if (!val) return;

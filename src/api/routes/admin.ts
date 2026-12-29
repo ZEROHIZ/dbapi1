@@ -284,14 +284,6 @@ export default {
             const updated = await AccountManager.updateAccount(id, updates);
             return new SuccessfulBody(updated);
         }),
-        '/admin/accounts/:id/reset-captcha': withAuth(async (req: any) => {
-            const { id } = req.params;
-            const updated = await AccountManager.resetAccountCaptcha(id);
-            if (!updated) {
-                return new Response({ code: 404, msg: "账号不存在" }, { statusCode: 404 });
-            }
-            return new SuccessfulBody(updated);
-        }),
         '/admin/browser-accounts/:id': withAuth(async (req: any) => {
             const { id } = req.params;
             const account = getBrowserAccountOr404(id);

@@ -10,7 +10,7 @@ import environment from "@/lib/environment.ts";
 import APIException from "@/lib/exceptions/APIException.ts";
 import logger from "@/lib/logger.ts";
 import requestLogger from "@/lib/request-logger.ts";
-import { computeRateLimitBackoffMs, isCaptchaRiskError, isRateLimitError } from "@/lib/scheduler.ts";
+import { computeRateLimitBackoffMs, isRateLimitError } from "@/lib/scheduler.ts";
 import FailureBody from "@/lib/response/FailureBody.ts";
 import Response from "@/lib/response/Response.ts";
 
@@ -230,22 +230,12 @@ export async function executeWithAccountRetry(opts: ExecuteWithRetryOptions): Pr
             }
             releaseAccount();
 
-            const captchaRequired = isCaptchaRiskError(err);
-            const rateLimited = captchaRequired || isRateLimitError(err);
-            if (captchaRequired) {
-                policyAction = "retry";
-                const targetAccount = opts.isPooled ? currentAccount : opts.matchedAccount;
-                if (targetAccount?.id) {
-                    if (opts.isPooled) {
-                        excludeAccountIds.add(targetAccount.id);
-                    }
-                    await AccountManager.markAccountNeedsCaptcha(targetAccount.id, err?.message || "710022004-rate limited");
-                }
-            } else if (rateLimited) {
+            const rateLimited = isRateLimitError(err);
+            if (rateLimited) {
                 policyAction = "retry";
                 if (opts.isPooled && currentAccount?.id) {
                     excludeAccountIds.add(currentAccount.id);
-                    await AccountManager.markAccountRateLimited(currentAccount.id, 90_000, err?.message || "rate limited");
+                    await AccountManager.markAccountRateLimited(currentAccount.id, 90_000, err?.message || "710022004-rate limited");
                 }
             }
 
@@ -286,11 +276,7 @@ export async function executeWithAccountRetry(opts: ExecuteWithRetryOptions): Pr
                     : opts.isPooled
                         ? "账号池"
                         : "匿名 Token";
-                const retryTag = captchaRequired
-                    ? `[重试 ${attempt}/${maxRetries}] [需验证] `
-                    : rateLimited
-                        ? `[重试 ${attempt}/${maxRetries}] [风控/限流] `
-                        : `[重试 ${attempt}/${maxRetries}] `;
+                const retryTag = rateLimited ? `[重试 ${attempt}/${maxRetries}] [风控/限流] ` : `[重试 ${attempt}/${maxRetries}] `;
 
                 requestLogger
                     .addLog({

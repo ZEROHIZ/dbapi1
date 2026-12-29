@@ -1,6 +1,6 @@
 /**
  * @file page-bridge.js
- * @description 注入到 https://www.doubao.com MAIN world 的桥接脚本，在真实浏览器页面环境中执行原生 window.fetch()（自动携带 Cookie / bdms 签名 / x-tt-passport-csrf-token）并流式回传响应分片，同时提供一键生图风控自测能力。
+ * @description 注入到 https://www.doubao.com MAIN world 的桥接脚本，在真实浏览器页面环境中执行原生 window.fetch()（自动携带 Cookie / bdms 签名 / x-tt-passport-csrf-token）并流式回传响应分片，支持 config/pull 显式预热同步与首次预热间隔缓冲，同时提供一键生图自测能力。
  */
 
 (() => {
@@ -47,7 +47,7 @@
         }
     }
 
-    async function ensurePageWarmup(meta) {
+    async function ensurePageWarmup(meta, settleDelayMs = 600) {
         if (pageWarmedAt > 0) {
             pageWarmupRequests++;
             return false;
@@ -107,6 +107,9 @@
             }
             pageWarmedAt = Date.now();
             pageWarmupRequests = 1;
+            if (settleDelayMs > 0) {
+                await new Promise((r) => setTimeout(r, settleDelayMs));
+            }
         })();
 
         try {
@@ -175,8 +178,11 @@
         const timeoutMs = Math.max(5000, Number(job.timeout || 60000));
         const timer = setTimeout(() => controller.abort(), timeoutMs);
 
+        const isExplicitWarmup = typeof job.url === "string" && job.url.includes("/alice/user/config/pull");
         try {
-            if (typeof job.url === "string" && job.url.includes("/chat/completion")) {
+            if (isExplicitWarmup) {
+                simulatePageInteraction();
+            } else if (typeof job.url === "string" && job.url.includes("/chat/completion")) {
                 let meta = {};
                 try {
                     const u = new URL(job.url);
@@ -199,6 +205,12 @@
                 credentials: "include",
                 signal: controller.signal,
             });
+
+            if (isExplicitWarmup) {
+                pageWarmedAt = Date.now();
+                pageWarmupRequests = 0;
+                lastPageWarmupInfo = `config/pull HTTP ${res.status}`;
+            }
 
             const metaHeaders = {};
             res.headers.forEach((v, k) => {

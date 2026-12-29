@@ -1,6 +1,6 @@
 /**
  * @file browser-service.ts
- * @description 豆包浏览器请求服务：优先级 0 复用已在线的 Chrome 扩展 doubao-bridge；优先级 1 针对绑定持久化档案且非 headless 模式，按【打开浏览器】同款干净 spawn(chrome.exe) + --load-extension 按需拉起（零 Playwright、零 CDP、空闲自动结束进程）；仅纯 sessionid 无绑定档案或 headless 模式才回退原有 Playwright 路径。
+ * @description 豆包浏览器请求服务：优先级 0 复用已在线的 Chrome 扩展 doubao-bridge；优先级 1 针对绑定持久化档案且非 headless 模式，按【打开浏览器】同款干净 spawn(chrome.exe) + --load-extension 按需拉起（零 Playwright、零 CDP、空闲自动结束进程）；支持异步等待进程彻底退出以避免 SingletonLock 撞锁并复用存活进程；仅纯 sessionid 无绑定档案或 headless 模式才回退原有 Playwright 路径。
  */
 
 import { spawn, execFile, ChildProcess } from "child_process";
@@ -237,6 +237,7 @@ class DoubaoBrowserService {
     private contextInitPromises = new Map<string, Promise<BrowserSession>>();
     private managedExtProcesses = new Map<string, ManagedExtensionProcess>();
     private managedExtLaunchPromises = new Map<string, Promise<void>>();
+    private pendingKillPromises = new Map<string, Promise<void>>();
     private idleTimer: NodeJS.Timeout | null = null;
     private sweepInterval: NodeJS.Timeout;
 
@@ -260,22 +261,76 @@ class DoubaoBrowserService {
         });
     }
 
-    private killManagedProcess(proc: ManagedExtensionProcess) {
+    private async killManagedProcess(proc: ManagedExtensionProcess): Promise<void> {
         if (this.managedExtProcesses.get(proc.key) === proc) {
             this.managedExtProcesses.delete(proc.key);
         }
         doubaoExtensionBridge.disconnectClientByToken(proc.token);
-        if (proc.exited) return;
-        proc.exited = true;
-        try {
-            if (process.platform === "win32" && proc.pid > 0) {
-                execFile("taskkill", ["/PID", String(proc.pid), "/T", "/F"], () => { });
-            } else {
-                proc.child.kill("SIGTERM");
+        if (proc.exited) {
+            const existingKill = this.pendingKillPromises.get(proc.key);
+            if (existingKill) {
+                await existingKill;
             }
-        } catch {
-            // ignore
+            return;
         }
+        proc.exited = true;
+
+        const killPromise = (async () => {
+            const exitWait = new Promise<void>((resolve) => {
+                if (proc.child.exitCode !== null || proc.child.killed) {
+                    resolve();
+                    return;
+                }
+                const timer = setTimeout(resolve, 3_000);
+                if (typeof timer.unref === "function") timer.unref();
+                proc.child.once("exit", () => {
+                    clearTimeout(timer);
+                    resolve();
+                });
+            });
+
+            const terminateWait = new Promise<void>((resolve) => {
+                try {
+                    if (process.platform === "win32" && proc.pid > 0) {
+                        const timer = setTimeout(resolve, 3_000);
+                        if (typeof timer.unref === "function") timer.unref();
+                        execFile("taskkill", ["/PID", String(proc.pid), "/T", "/F"], () => {
+                            clearTimeout(timer);
+                            resolve();
+                        });
+                    } else {
+                        proc.child.kill("SIGTERM");
+                        resolve();
+                    }
+                } catch {
+                    resolve();
+                }
+            });
+
+            await Promise.all([terminateWait, exitWait]);
+            if (process.platform === "win32") {
+                await new Promise((resolve) => setTimeout(resolve, 250));
+            }
+        })();
+
+        this.pendingKillPromises.set(proc.key, killPromise);
+        try {
+            await killPromise;
+        } finally {
+            if (this.pendingKillPromises.get(proc.key) === killPromise) {
+                this.pendingKillPromises.delete(proc.key);
+            }
+        }
+    }
+
+    public touchAccountActivity(context: AccountContext): void {
+        const key = context.accountId || context.token || "default";
+        const now = Date.now();
+        const managed = this.managedExtProcesses.get(key);
+        if (managed) managed.lastUsed = now;
+        const session = this.sessions.get(key);
+        if (session) session.lastUsed = now;
+        doubaoExtensionBridge.touchClientActivity(context.token);
     }
 
     private async ensureCleanExtensionProcess(
@@ -284,19 +339,27 @@ class DoubaoBrowserService {
         wantMode: DoubaoBrowserWindowMode
     ): Promise<void> {
         const key = context.accountId || context.token || "default";
+        const pendingKill = this.pendingKillPromises.get(key);
+        if (pendingKill) {
+            await pendingKill;
+        }
         if (doubaoExtensionBridge.hasConnectedClient(context.token)) {
+            this.touchAccountActivity(context);
             return;
         }
         const existingProc = this.managedExtProcesses.get(key);
         if (existingProc && !existingProc.exited) {
             if (existingProc.windowMode !== wantMode && doubaoExtensionBridge.getClientActivity(existingProc.token).activeRequests === 0) {
-                this.killManagedProcess(existingProc);
+                await this.killManagedProcess(existingProc);
             } else {
+                existingProc.lastUsed = Date.now();
+                doubaoExtensionBridge.touchClientActivity(context.token);
                 await doubaoExtensionBridge.waitForClientReady(
                     context.token,
-                    25_000,
+                    20_000,
                     () => existingProc.exited ? "按需拉起的浏览器进程已提前退出（档案可能被未加载插件的旧窗口占用）" : null
                 );
+                existingProc.lastUsed = Date.now();
                 return;
             }
         }
@@ -388,7 +451,7 @@ class DoubaoBrowserService {
                     `[DoubaoBrowserService] 干净浏览器+扩展账号 [${key}] 已就绪 (pid=${proc.pid}, +${Date.now() - proc.startedAt}ms)`
                 );
             } catch (err) {
-                this.killManagedProcess(proc);
+                await this.killManagedProcess(proc);
                 throw err;
             }
         })();
@@ -1389,7 +1452,7 @@ class DoubaoBrowserService {
                 logger.info(
                     `[DoubaoBrowserService] 空闲超时，自动关闭按需拉起的干净浏览器进程释放内存: ${proc.key} (pid=${proc.pid})`
                 );
-                this.killManagedProcess(proc);
+                await this.killManagedProcess(proc);
             }
         }
         for (const session of [...this.sessions.values()]) {

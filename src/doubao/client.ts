@@ -1,6 +1,6 @@
 /**
  * @file client.ts
- * @description 豆包上游 HTTP 公共客户端，统一管理请求指纹、协议层干净 sessionid-only 请求（不混入浏览器同步 Cookie/旧 fp/旧 msToken 以避免触发 shark_admin 严检）、三档请求模式（protocol / browser / auto）、forceBrowserMode 路由（含浏览器模式下会话删除走原生 fetch）及风控命中自动切换浏览器/扩展上下文重试。
+ * @description 豆包上游 HTTP 公共客户端，统一管理请求指纹、协议层干净 sessionid-only 请求、三档请求模式（protocol / browser / auto）、forceBrowserMode 路由、主动会话预热（warmupDoubaoSession，支持 /alice/user/config/pull）及异常自动切换浏览器/扩展上下文重试。
  */
 
 import crypto from "crypto";
@@ -297,6 +297,63 @@ async function warmupDoubaoProtocol(context: AccountContext, token: string, logT
     } finally {
         inFlightWarmups.delete(accountKey);
     }
+}
+
+/**
+ * 主动执行一次会话预热（POST /alice/user/config/pull），在 browser 模式下走浏览器/扩展上下文，否则走协议上下文。
+ * 预热异常仅记警告日志，不阻断后续主请求。
+ */
+export async function warmupDoubaoSession(
+    context: AccountContext,
+    logTag: string = "Doubao Warmup"
+): Promise<void> {
+    const token = await acquireToken(context.token);
+    const mode = normalizeDoubaoRequestMode(AccountManager.getSettings().doubaoRequestMode);
+    if (mode === "browser") {
+        const startedAt = Date.now();
+        const url = buildFullUrl("https://www.doubao.com/alice/user/config/pull", {
+            version_code: DOUBAO_VERSION_CODE,
+            language: "zh",
+            device_platform: "web",
+            doubao_device_platform: "web",
+            aid: DOUBAO_ASSISTANT_ID,
+            os: "windows",
+            real_aid: DOUBAO_ASSISTANT_ID,
+            pkg_type: "release_version",
+            device_id: context.deviceId,
+            pc_version: DOUBAO_PC_VERSION,
+            doubao_pc_version: DOUBAO_PC_VERSION,
+            web_id: context.webId,
+            tea_uuid: context.webId,
+            region: "CN",
+            sys_region: "CN",
+            samantha_web: 1,
+            web_platform: "browser",
+            "use-olympus-account": 1,
+            web_tab_id: util.uuid(),
+        });
+        try {
+            const res = await doubaoBrowserService.request("post", url, context, {
+                data: { objects: [145], reason: 2 },
+                headers: {
+                    Accept: "application/json, text/plain, */*",
+                    "agw-js-conv": "str",
+                    "Content-Type": "application/json",
+                },
+                timeout: 30000,
+            });
+            doubaoBrowserService.touchAccountActivity(context);
+            logger.info(
+                `[${logTag}] 浏览器/扩展预热完成 (status=${res.status}, +${Date.now() - startedAt}ms, /alice/user/config/pull)`
+            );
+        } catch (err: any) {
+            logger.warn(
+                `[${logTag}] 浏览器/扩展预热异常 (+${Date.now() - startedAt}ms): ${err?.message || err}`
+            );
+        }
+        return;
+    }
+    await warmupDoubaoProtocol(context, token, logTag);
 }
 
 function recordProtocolWarmupRiskHit(accountKey: string, logTag: string): void {

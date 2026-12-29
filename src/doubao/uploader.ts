@@ -1,6 +1,6 @@
 /**
  * @file uploader.ts
- * @description 豆包 ImageX / TOS 公共文件与参考图上传模块，统一提供 URL 校验、STS 授权、AWS4 签名、图片尺寸嗅探及上传提交。
+ * @description 豆包 ImageX / TOS 公共文件与参考图上传模块，统一提供 URL 校验、STS 授权（走干净协议避免提前拉起浏览器）、AWS4 签名、图片尺寸嗅探及上传提交。
  */
 
 import crypto from "crypto";
@@ -162,6 +162,7 @@ async function acquireUploadAuth(context: AccountContext, resourceType: number) 
         {
             data: { tenant_id: "5", scene_id: "5", resource_type: resourceType },
             headers: { "agw-js-conv": "str" },
+            skipBrowserMode: true,
         },
         "UploadAuth"
     );

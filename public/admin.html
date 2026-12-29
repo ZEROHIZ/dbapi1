@@ -17,7 +17,9 @@
     <!-- Fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=DM+Sans:wght@400;500;700&display=swap" rel="stylesheet">
+    <link
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=DM+Sans:wght@400;500;700&display=swap"
+        rel="stylesheet">
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
@@ -110,13 +112,18 @@
 
 <body class="antialiased">
     <div id="app" v-cloak class="min-h-screen flex">
-        
+
         <!-- Sidebar Navigation -->
         <aside class="fixed inset-y-0 left-0 w-64 glass-card m-4 hidden lg:flex flex-col z-50">
             <div class="p-6">
                 <div class="flex items-center gap-3">
-                    <div class="w-10 h-10 bg-primary rounded-xl flex items-center justify-center shadow-lg shadow-primary/30">
-                        <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-white w-6 h-6"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"></path></svg>
+                    <div
+                        class="w-10 h-10 bg-primary rounded-xl flex items-center justify-center shadow-lg shadow-primary/30">
+                        <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"
+                            stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+                            class="text-white w-6 h-6">
+                            <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"></path>
+                        </svg>
                     </div>
                     <div>
                         <h1 class="font-display font-bold text-lg leading-tight">豆包 API</h1>
@@ -126,36 +133,98 @@
             </div>
 
             <nav class="flex-1 px-4 space-y-1">
-                <a v-for="item in navItems" :key="item.id" 
-                   :href="'#' + item.id"
-                   @click.prevent="switchPage(item.id)"
-                   :class="['nav-link', activePage === item.id ? 'active' : '']">
+                <a v-for="item in navItems" :key="item.id" :href="'#' + item.id" @click.prevent="switchPage(item.id)"
+                    :class="['nav-link', activePage === item.id ? 'active' : '']">
                     <!-- Dashboard Icon -->
-                    <svg v-if="item.icon === 'layout-dashboard'" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 flex-shrink-0"><rect x="3" y="3" width="7" height="9"></rect><rect x="14" y="3" width="7" height="5"></rect><rect x="14" y="11" width="7" height="9"></rect><rect x="3" y="15" width="7" height="6"></rect></svg>
+                    <svg v-if="item.icon === 'layout-dashboard'" xmlns="http://www.w3.org/2000/svg" width="20"
+                        height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 flex-shrink-0">
+                        <rect x="3" y="3" width="7" height="9"></rect>
+                        <rect x="14" y="3" width="7" height="5"></rect>
+                        <rect x="14" y="11" width="7" height="9"></rect>
+                        <rect x="3" y="15" width="7" height="6"></rect>
+                    </svg>
                     <!-- Users Icon -->
-                    <svg v-if="item.icon === 'users'" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 flex-shrink-0"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
+                    <svg v-if="item.icon === 'users'" xmlns="http://www.w3.org/2000/svg" width="20" height="20"
+                        viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                        stroke-linejoin="round" class="w-5 h-5 flex-shrink-0">
+                        <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+                        <circle cx="9" cy="7" r="4"></circle>
+                        <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+                        <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+                    </svg>
                     <!-- Monitor Icon -->
-                    <svg v-if="item.icon === 'monitor'" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 flex-shrink-0"><rect x="2" y="3" width="20" height="14" rx="2"></rect><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="17" x2="12" y2="21"></line></svg>
+                    <svg v-if="item.icon === 'monitor'" xmlns="http://www.w3.org/2000/svg" width="20" height="20"
+                        viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                        stroke-linejoin="round" class="w-5 h-5 flex-shrink-0">
+                        <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+                        <line x1="8" y1="21" x2="16" y2="21"></line>
+                        <line x1="12" y1="17" x2="12" y2="21"></line>
+                    </svg>
                     <!-- Box Icon -->
-                    <svg v-if="item.icon === 'box'" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 flex-shrink-0"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path><polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline><line x1="12" y1="22.08" x2="12" y2="12"></line></svg>
+                    <svg v-if="item.icon === 'box'" xmlns="http://www.w3.org/2000/svg" width="20" height="20"
+                        viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                        stroke-linejoin="round" class="w-5 h-5 flex-shrink-0">
+                        <path
+                            d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z">
+                        </path>
+                        <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>
+                        <line x1="12" y1="22.08" x2="12" y2="12"></line>
+                    </svg>
                     <!-- Image Icon -->
-                    <svg v-if="item.icon === 'image'" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 flex-shrink-0"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>
+                    <svg v-if="item.icon === 'image'" xmlns="http://www.w3.org/2000/svg" width="20" height="20"
+                        viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                        stroke-linejoin="round" class="w-5 h-5 flex-shrink-0">
+                        <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+                        <circle cx="8.5" cy="8.5" r="1.5"></circle>
+                        <polyline points="21 15 16 10 5 21"></polyline>
+                    </svg>
                     <!-- Chart Icon -->
-                    <svg v-if="item.icon === 'line-chart'" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 flex-shrink-0"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+                    <svg v-if="item.icon === 'line-chart'" xmlns="http://www.w3.org/2000/svg" width="20" height="20"
+                        viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                        stroke-linejoin="round" class="w-5 h-5 flex-shrink-0">
+                        <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+                    </svg>
                     <!-- Settings Icon -->
-                    <svg v-if="item.icon === 'settings'" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 flex-shrink-0"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+                    <svg v-if="item.icon === 'settings'" xmlns="http://www.w3.org/2000/svg" width="20" height="20"
+                        viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                        stroke-linejoin="round" class="w-5 h-5 flex-shrink-0">
+                        <circle cx="12" cy="12" r="3"></circle>
+                        <path
+                            d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z">
+                        </path>
+                    </svg>
                     <!-- Key Icon (Auth) -->
-                    <svg v-if="item.icon === 'key'" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 flex-shrink-0"><path d="m21 2-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+                    <svg v-if="item.icon === 'key'" xmlns="http://www.w3.org/2000/svg" width="20" height="20"
+                        viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                        stroke-linejoin="round" class="w-5 h-5 flex-shrink-0">
+                        <path
+                            d="m21 2-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4" />
+                    </svg>
                     <!-- File Text Icon (Logs) -->
-                    <svg v-if="item.icon === 'file-text'" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 flex-shrink-0"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line><polyline points="10 9 9 9 8 9"></polyline></svg>
+                    <svg v-if="item.icon === 'file-text'" xmlns="http://www.w3.org/2000/svg" width="20" height="20"
+                        viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                        stroke-linejoin="round" class="w-5 h-5 flex-shrink-0">
+                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                        <polyline points="14 2 14 8 20 8"></polyline>
+                        <line x1="16" y1="13" x2="8" y2="13"></line>
+                        <line x1="16" y1="17" x2="8" y2="17"></line>
+                        <polyline points="10 9 9 9 8 9"></polyline>
+                    </svg>
                     <!-- Play Circle Icon (Playground) -->
-                    <svg v-if="item.icon === 'play-circle'" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 flex-shrink-0"><circle cx="12" cy="12" r="10"></circle><polygon points="10 8 16 12 10 16 10 8"></polygon></svg>
+                    <svg v-if="item.icon === 'play-circle'" xmlns="http://www.w3.org/2000/svg" width="20" height="20"
+                        viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                        stroke-linejoin="round" class="w-5 h-5 flex-shrink-0">
+                        <circle cx="12" cy="12" r="10"></circle>
+                        <polygon points="10 8 16 12 10 16 10 8"></polygon>
+                    </svg>
                     <span class="font-medium font-display leading-none">{{ item.name }}</span>
                 </a>
             </nav>
 
             <div class="p-4 border-t border-slate-200/50 dark:border-slate-800/50">
-                <div class="bg-primary/5 dark:bg-primary/10 rounded-2xl p-4 flex flex-col gap-2 animate-in fade-in duration-300">
+                <div
+                    class="bg-primary/5 dark:bg-primary/10 rounded-2xl p-4 flex flex-col gap-2 animate-in fade-in duration-300">
                     <div class="flex items-center justify-between">
                         <span class="text-[10px] font-bold text-slate-400 uppercase tracking-wider">API 渠道</span>
                         <span class="text-xs font-medium text-primary">{{ stats.totalAccounts }} 个</span>
@@ -165,8 +234,15 @@
                         <span class="text-xs font-medium text-indigo-400">{{ stats.totalBrowserAccounts || 0 }} 个</span>
                     </div>
                 </div>
-                <button @click="logout" class="w-full mt-4 flex items-center gap-3 px-4 py-3 rounded-xl text-danger hover:bg-danger/5 transition-colors">
-                    <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path><polyline points="16 17 21 12 16 7"></polyline><line x1="21" y1="12" x2="9" y2="12"></line></svg>
+                <button @click="logout"
+                    class="w-full mt-4 flex items-center gap-3 px-4 py-3 rounded-xl text-danger hover:bg-danger/5 transition-colors">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none"
+                        stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+                        class="w-5 h-5">
+                        <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+                        <polyline points="16 17 21 12 16 7"></polyline>
+                        <line x1="21" y1="12" x2="9" y2="12"></line>
+                    </svg>
                     <span class="font-medium font-display">登出</span>
                 </button>
             </div>
@@ -174,21 +250,47 @@
 
         <!-- Main Content -->
         <main class="flex-1 lg:ml-[280px] p-4 lg:p-8 flex flex-col gap-6">
-            
+
             <header class="flex items-center justify-between">
                 <div>
-                    <h2 class="text-2xl font-display font-bold text-slate-800 dark:text-white">{{ currentPageTitle }}</h2>
+                    <h2 class="text-2xl font-display font-bold text-slate-800 dark:text-white">{{ currentPageTitle }}
+                    </h2>
                     <p class="text-sm text-slate-500">{{ currentPageDesc }}</p>
                 </div>
                 <div class="flex items-center gap-3">
-                    <button @click="toggleTheme" class="w-10 h-10 glass-card flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors" title="切换简约米白 / 高奢黑金主题">
-                        <svg v-if="isDark" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 text-amber-400"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
-                        <svg v-else xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 text-amber-600"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+                    <button @click="toggleTheme"
+                        class="w-10 h-10 glass-card flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                        title="切换简约米白 / 高奢黑金主题">
+                        <svg v-if="isDark" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24"
+                            fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                            stroke-linejoin="round" class="w-5 h-5 text-amber-400">
+                            <circle cx="12" cy="12" r="4" />
+                            <path d="M12 2v2" />
+                            <path d="M12 20v2" />
+                            <path d="m4.93 4.93 1.41 1.41" />
+                            <path d="m17.66 17.66 1.41 1.41" />
+                            <path d="M2 12h2" />
+                            <path d="M20 12h2" />
+                            <path d="m6.34 17.66-1.41 1.41" />
+                            <path d="m19.07 4.93-1.41 1.41" />
+                        </svg>
+                        <svg v-else xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24"
+                            fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                            stroke-linejoin="round" class="w-5 h-5 text-amber-600">
+                            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+                        </svg>
                     </button>
-                    <button @click="fetchData" :class="{'animate-spin': loading}" class="w-10 h-10 glass-card flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors">
-                        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 text-primary"><path d="M23 4v6h-6"></path><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
+                    <button @click="fetchData" :class="{'animate-spin': loading}"
+                        class="w-10 h-10 glass-card flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors">
+                        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none"
+                            stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+                            class="w-5 h-5 text-primary">
+                            <path d="M23 4v6h-6"></path>
+                            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+                        </svg>
                     </button>
-                    <button @click="restartService" class="hidden sm:flex items-center gap-2 glass-card px-4 py-2 text-xs font-medium text-danger hover:bg-danger/10 transition-colors">
+                    <button @click="restartService"
+                        class="hidden sm:flex items-center gap-2 glass-card px-4 py-2 text-xs font-medium text-danger hover:bg-danger/10 transition-colors">
                         重启服务
                     </button>
                     <div class="hidden sm:flex items-center gap-2 glass-card px-4 py-2">
@@ -206,7 +308,8 @@
                         <div class="w-10 h-10 bg-indigo-500/10 rounded-xl flex items-center justify-center">
                             <i data-lucide="users" class="text-indigo-500 w-5 h-5"></i>
                         </div>
-                        <span class="text-[10px] font-bold text-slate-400 uppercase">已启用: {{ stats.enabledAccounts }}/{{ stats.totalAccounts }}</span>
+                        <span class="text-[10px] font-bold text-slate-400 uppercase">已启用: {{ stats.enabledAccounts }}/{{
+                            stats.totalAccounts }}</span>
                     </div>
                     <div>
                         <div class="text-3xl font-display font-bold text-indigo-500">{{ stats.totalAccounts }}</div>
@@ -219,10 +322,12 @@
                         <div class="w-10 h-10 bg-violet-500/10 rounded-xl flex items-center justify-center">
                             <i data-lucide="chrome" class="text-violet-500 w-5 h-5"></i>
                         </div>
-                        <span class="text-[10px] font-bold text-slate-400 uppercase">已启用: {{ stats.enabledBrowserAccounts || 0 }}/{{ stats.totalBrowserAccounts || 0 }}</span>
+                        <span class="text-[10px] font-bold text-slate-400 uppercase">已启用: {{
+                            stats.enabledBrowserAccounts || 0 }}/{{ stats.totalBrowserAccounts || 0 }}</span>
                     </div>
                     <div>
-                        <div class="text-3xl font-display font-bold text-violet-500">{{ stats.totalBrowserAccounts || 0 }}</div>
+                        <div class="text-3xl font-display font-bold text-violet-500">{{ stats.totalBrowserAccounts || 0
+                            }}</div>
                         <p class="text-xs text-slate-500">浏览器档案总数</p>
                     </div>
                 </div>
@@ -233,9 +338,12 @@
                             <i data-lucide="check-circle" class="text-accent w-5 h-5"></i>
                         </div>
                         <div class="flex gap-2">
-                             <div class="w-8 h-4 rounded bg-success/10 text-success text-[10px] flex items-center justify-center font-bold">{{stats.statusCounts.idle}}</div>
-                             <div class="w-8 h-4 rounded bg-warning/10 text-warning text-[10px] flex items-center justify-center font-bold">{{stats.statusCounts.cooldown}}</div>
-                             <div v-if="stats.statusCounts.captcha > 0" class="w-8 h-4 rounded bg-rose-500/10 text-rose-500 text-[10px] flex items-center justify-center font-bold" title="需验证">{{stats.statusCounts.captcha}}</div>
+                            <div
+                                class="w-8 h-4 rounded bg-success/10 text-success text-[10px] flex items-center justify-center font-bold">
+                                {{stats.statusCounts.idle}}</div>
+                            <div
+                                class="w-8 h-4 rounded bg-warning/10 text-warning text-[10px] flex items-center justify-center font-bold">
+                                {{stats.statusCounts.cooldown}}</div>
                         </div>
                     </div>
                     <div>
@@ -275,23 +383,31 @@
                     <div class="flex items-center justify-between mb-6">
                         <h4 class="font-display font-bold">Token 消耗趋势</h4>
                         <div class="flex gap-2">
-                           <button @click="toggleChartView('day')" :class="chartView === 'day' ? 'bg-primary text-white shadow-lg shadow-primary/20' : 'bg-slate-100 dark:bg-slate-800 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200'" class="text-xs px-3 py-1 rounded-lg font-medium transition-all">按天</button>
-                           <button @click="toggleChartView('week')" :class="chartView === 'week' ? 'bg-primary text-white shadow-lg shadow-primary/20' : 'bg-slate-100 dark:bg-slate-800 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200'" class="text-xs px-3 py-1 rounded-lg font-medium transition-all">按周</button>
+                            <button @click="toggleChartView('day')"
+                                :class="chartView === 'day' ? 'bg-primary text-white shadow-lg shadow-primary/20' : 'bg-slate-100 dark:bg-slate-800 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200'"
+                                class="text-xs px-3 py-1 rounded-lg font-medium transition-all">按天</button>
+                            <button @click="toggleChartView('week')"
+                                :class="chartView === 'week' ? 'bg-primary text-white shadow-lg shadow-primary/20' : 'bg-slate-100 dark:bg-slate-800 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200'"
+                                class="text-xs px-3 py-1 rounded-lg font-medium transition-all">按周</button>
                         </div>
                     </div>
                     <div class="h-[250px] flex items-end gap-1 pb-8 px-2 transition-all">
                         <div v-for="(h, i) in tokenChartData" :key="i" class="flex-1 h-full group relative">
-                             <div class="bg-primary/20 group-hover:bg-primary/40 transition-all rounded-t-lg w-full absolute bottom-0" 
-                                  :style="{height: Math.max(2, (h / Math.max(10, ...tokenChartData, 100)) * 100) + '%'}"></div>
-                             <div class="bg-primary rounded-t-lg w-full absolute bottom-0" 
-                                  :style="{height: Math.max(1, (h / Math.max(10, ...tokenChartData, 100)) * 40) + '%'}"></div>
-                             <div class="absolute -top-8 left-1/2 -translate-x-1/2 bg-slate-800 text-white text-[10px] px-2 py-1 rounded opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap z-10">{{h}}k tokens</div>
+                            <div class="bg-primary/20 group-hover:bg-primary/40 transition-all rounded-t-lg w-full absolute bottom-0"
+                                :style="{height: Math.max(2, (h / Math.max(10, ...tokenChartData, 100)) * 100) + '%'}">
+                            </div>
+                            <div class="bg-primary rounded-t-lg w-full absolute bottom-0"
+                                :style="{height: Math.max(1, (h / Math.max(10, ...tokenChartData, 100)) * 40) + '%'}">
+                            </div>
+                            <div
+                                class="absolute -top-8 left-1/2 -translate-x-1/2 bg-slate-800 text-white text-[10px] px-2 py-1 rounded opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap z-10">
+                                {{h}}k tokens</div>
                         </div>
                     </div>
                     <div class="flex justify-between mt-4 px-2">
-                         <span v-for="(d, idx) in usageChartLabels" :key="idx" 
-                               v-if="chartView === 'week' || (idx % 4 === 0)"
-                               class="text-[10px] font-bold text-slate-400 uppercase">{{d}}</span>
+                        <span v-for="(d, idx) in usageChartLabels" :key="idx"
+                            v-if="chartView === 'week' || (idx % 4 === 0)"
+                            class="text-[10px] font-bold text-slate-400 uppercase">{{d}}</span>
                     </div>
                 </div>
 
@@ -305,7 +421,8 @@
                                 <span class="font-display font-bold">{{ item.value }}%</span>
                             </div>
                             <div class="w-full bg-slate-100 dark:bg-slate-800 h-2 rounded-full overflow-hidden">
-                                <div class="h-full rounded-full" :class="item.color" :style="{ width: item.value + '%' }"></div>
+                                <div class="h-full rounded-full" :class="item.color"
+                                    :style="{ width: item.value + '%' }"></div>
                             </div>
                         </div>
                     </div>
@@ -327,38 +444,54 @@
 
         <!-- Login Overlay -->
         <div v-if="!authorized" class="fixed inset-0 z-[200] flex items-center justify-center bg-[#0b0f1a]">
-             <div class="glass-card w-full max-w-sm p-8 flex flex-col items-center gap-6 shadow-indigo-500/20 shadow-2xl">
-                 <div class="w-16 h-16 bg-primary rounded-3xl flex items-center justify-center shadow-xl shadow-primary/40 mb-2">
-                     <i data-lucide="shield-check" class="text-white w-8 h-8"></i>
-                 </div>
-                 <div class="text-center">
-                     <h2 class="text-2xl font-display font-bold">权限验证</h2>
-                     <p class="text-xs text-slate-500 mt-1">请输入管理员密码以继续。</p>
-                 </div>
-                 <form @submit.prevent="login" class="w-full space-y-4">
-                     <div class="relative">
-                        <input v-model="loginPass" type="password" placeholder="管理员密码" class="input-field transition-all text-center">
+            <div
+                class="glass-card w-full max-w-sm p-8 flex flex-col items-center gap-6 shadow-indigo-500/20 shadow-2xl">
+                <div
+                    class="w-16 h-16 bg-primary rounded-3xl flex items-center justify-center shadow-xl shadow-primary/40 mb-2">
+                    <i data-lucide="shield-check" class="text-white w-8 h-8"></i>
+                </div>
+                <div class="text-center">
+                    <h2 class="text-2xl font-display font-bold">权限验证</h2>
+                    <p class="text-xs text-slate-500 mt-1">请输入管理员密码以继续。</p>
+                </div>
+                <form @submit.prevent="login" class="w-full space-y-4">
+                    <div class="relative">
+                        <input v-model="loginPass" type="password" placeholder="管理员密码"
+                            class="input-field transition-all text-center">
                         <p v-if="loginError" class="text-[10px] text-danger mt-2 text-center">{{ loginError }}</p>
-                     </div>
-                     <button type="submit" class="w-full btn-indigo py-4 shadow-xl">
+                    </div>
+                    <button type="submit" class="w-full btn-indigo py-4 shadow-xl">
                         <span>进入管理后台</span>
                         <i data-lucide="arrow-right" class="w-4 h-4"></i>
-                     </button>
-                 </form>
-                 <p class="text-[10px] text-slate-600 font-medium">由 Doubao Token Auth 安全加固</p>
-             </div>
+                    </button>
+                </form>
+                <p class="text-[10px] text-slate-600 font-medium">由 Doubao Token Auth 安全加固</p>
+            </div>
         </div>
 
         <!-- Toast -->
-        <div v-for="toast in toasts" :key="toast.id" class="fixed bottom-8 right-8 z-[300] glass-card px-6 py-4 flex items-center gap-4 animate-in slide-in-from-right duration-300">
-             <div :class="toast.type === 'error' ? 'bg-danger/10 text-danger' : 'bg-accent/10 text-accent'" class="w-8 h-8 rounded-lg flex items-center justify-center">
-                 <svg v-if="toast.type === 'error'" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-                 <svg v-else xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-             </div>
-             <div>
-                 <div class="text-sm font-bold">{{ toast.title }}</div>
-                 <div class="text-[10px] text-slate-500">{{ toast.msg }}</div>
-             </div>
+        <div v-for="toast in toasts" :key="toast.id"
+            class="fixed bottom-8 right-8 z-[300] glass-card px-6 py-4 flex items-center gap-4 animate-in slide-in-from-right duration-300">
+            <div :class="toast.type === 'error' ? 'bg-danger/10 text-danger' : 'bg-accent/10 text-accent'"
+                class="w-8 h-8 rounded-lg flex items-center justify-center">
+                <svg v-if="toast.type === 'error'" xmlns="http://www.w3.org/2000/svg" width="16" height="16"
+                    viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                    stroke-linejoin="round" class="w-4 h-4">
+                    <circle cx="12" cy="12" r="10" />
+                    <line x1="12" y1="8" x2="12" y2="12" />
+                    <line x1="12" y1="16" x2="12.01" y2="16" />
+                </svg>
+                <svg v-else xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none"
+                    stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+                    class="w-4 h-4">
+                    <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
+                    <polyline points="22 4 12 14.01 9 11.01" />
+                </svg>
+            </div>
+            <div>
+                <div class="text-sm font-bold">{{ toast.title }}</div>
+                <div class="text-[10px] text-slate-500">{{ toast.msg }}</div>
+            </div>
         </div>
     </div>
 
@@ -367,4 +500,5 @@
     <script src="https://unpkg.com/lucide@latest"></script>
     <script src="/js/admin.js"></script>
 </body>
+
 </html>

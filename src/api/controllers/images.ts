@@ -1,6 +1,6 @@
 /**
  * 图像生成控制器 (Image Generation Controller)
- * 核心职责：基于公共豆包客户端/上传器/SSE 解析器与新版生图协议模块（/chat/completion + chat_ability ability_type:3）处理文生图/图生图、严格模型白名单校验、画幅比例透传及上游真实模型追踪。
+ * 核心职责：基于公共豆包客户端/上传器/SSE 解析器与新版生图协议模块（/chat/completion + chat_ability ability_type:3）处理文生图/图生图、参考图上传后并行预热、严格模型白名单校验、画幅比例透传及上游真实模型追踪。
  */
 import { PassThrough } from "stream";
 import path from "path";
@@ -23,7 +23,9 @@ import {
     normalizeAccount,
     removeConversation,
     tokenSplit,
+    warmupDoubaoSession,
 } from "@/doubao/client.ts";
+import { doubaoBrowserService } from "@/doubao/browser-service.ts";
 import { uploadFile } from "@/doubao/uploader.ts";
 import {
     extractConversationId,
@@ -86,13 +88,19 @@ function getConfiguredImageGenerationDelayMs() {
     return Math.max(0, delayMs);
 }
 
-async function waitBeforeImageGenerationIfNeeded() {
+async function waitBeforeImageGenerationIfNeeded(context: AccountContext) {
     const delayMs = getConfiguredImageGenerationDelayMs();
-    if (delayMs <= 0) {
-        return;
+    if (delayMs > 0) {
+        logger.info(`参考图已就绪，触发预热并等待 ${delayMs}ms 后再发起图片生成`);
+        await Promise.all([
+            warmupDoubaoSession(context, "Image Post-Upload Warmup"),
+            new Promise(resolve => setTimeout(resolve, delayMs)),
+        ]);
+    } else {
+        logger.info("参考图已就绪，执行预热后发起图片生成");
+        await warmupDoubaoSession(context, "Image Post-Upload Warmup");
     }
-    logger.info(`参考图已就绪，等待 ${delayMs}ms 后再发起图片生成`);
-    await new Promise(resolve => setTimeout(resolve, delayMs));
+    doubaoBrowserService.touchAccountActivity(context);
 }
 
 interface UploadedImageAttachment {
@@ -156,7 +164,7 @@ async function prepareImageRequestPayload(
     if (!ratio) ratio = "1:1";
 
     if (uploadedAttachments.length > 0) {
-        await waitBeforeImageGenerationIfNeeded();
+        await waitBeforeImageGenerationIfNeeded(context);
     }
 
     const contentBlocks: any[] = [];
