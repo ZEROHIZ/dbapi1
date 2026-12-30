@@ -1,14 +1,14 @@
 /**
  * @file chat.ts
- * @description 处理豆包 AI 对话的核心逻辑控制器，基于公共豆包客户端、上传器与 SSE 解析器实现消息预处理、流式/非流式响应转换与会话管理。
+ * @description 处理豆包 AI 对话的核心逻辑控制器，基于公共豆包客户端、上传器与 SSE 解析器实现消息预处理（无状态多轮支持提取全部消息附件并去重、带图请求保留完整上下文与 system 提示词）、流式/非流式响应转换与会话管理。
  */
 
-import {PassThrough} from "stream";
+import { PassThrough } from "stream";
 import _ from "lodash";
 
 import APIException from "@/lib/exceptions/APIException.ts";
 import EX from "@/api/consts/exceptions.ts";
-import {createParser} from "eventsource-parser";
+import { createParser } from "eventsource-parser";
 import logger from "@/lib/logger.ts";
 import util from "@/lib/util.ts";
 import AccountManager from "@/lib/account-manager.ts";
@@ -26,6 +26,13 @@ import {
 } from "@/doubao/client.ts";
 import { uploadFile } from "@/doubao/uploader.ts";
 import { isGenerationLimitText, parseNewSseEvent } from "@/doubao/sse.ts";
+import {
+    TOOL_CALL_END,
+    TOOL_CALL_START,
+    extractRefFileUrls as extractRefFileUrlsCore,
+    maskBase64InString,
+    messagesPrepare as messagesPrepareCore,
+} from "@/doubao/chat-prepare.ts";
 
 // 豆包模型名称
 const MODEL_NAME = "doubao";
@@ -37,50 +44,6 @@ async function request(method: string, uri: string, context: AccountContext, opt
 }
 
 // ===== 工具调用 (Tool Calling) 逻辑支持 =====
-
-const TOOL_CALL_START = "<<<tool_call>>>";
-const TOOL_CALL_END = "<<<end_tool_call>>>";
-
-/**
- * 将 OpenAI 的 tools 格式转换为提示词，并注入到 system prompt 中
- */
-function buildToolSystemPrompt(tools: any[]): string {
-    if (!tools || !tools.length) return "";
-    const toolDescriptions = tools
-        .filter((t: any) => t?.type === "function" && t?.function)
-        .map((t: any) => {
-            const fn = t.function;
-            let desc = `- **${fn.name}**`;
-            if (fn.description) desc += `: ${fn.description}`;
-            if (fn.parameters?.properties) {
-                const params = Object.entries(fn.parameters.properties)
-                    .map(([k, v]: [string, any]) => {
-                        const required = fn.parameters.required?.includes(k) ? "(required)" : "(optional)";
-                        return `    - ${k} (${v.type || "any"}) ${required}: ${v.description || ""}`;
-                    })
-                    .join("\n");
-                desc += "\n  Params:\n" + params;
-            }
-            return desc;
-        })
-        .join("\n\n");
-
-    return `You are an action-oriented assistant with tool-calling capability. Use tools when they are the most direct way to complete the user request.
-
-Tool call format:
-${TOOL_CALL_START}
-{"name":"tool_name","arguments":{"key":"value"}}
-${TOOL_CALL_END}
-
-Available tools:
-${toolDescriptions}
-
-Rules:
-1. Prefer tool calls for concrete actions.
-2. Keep normal text concise when a tool call is needed.
-3. Arguments must be valid JSON.
-4. If no tool fits, reply normally.`;
-}
 
 /**
  * 解析文本中的工具调用 tool_call
@@ -167,18 +130,19 @@ async function createCompletion(
         logger.info(`收到 ${messages.length} 条消息`);
         const context = normalizeAccount(account);
 
-        const refFileUrls = extractRefFileUrls(messages);
+        if (!/[0-9a-zA-Z]{24}/.test(refConvId)) refConvId = "";
+        const isRefConv = !!refConvId;
+
+        const refFileUrls = extractRefFileUrls(messages, isRefConv);
         const refs = refFileUrls.length
             ? await Promise.all(
                 refFileUrls.map((fileUrl) => uploadFile(fileUrl, context))
             )
             : [];
 
-        if (!/[0-9a-zA-Z]{24}/.test(refConvId)) refConvId = "";
-
         let response;
         if (modelId === "doubao-pro") {
-            const prepared = messagesPrepare(messages, refs, !!refConvId, tools);
+            const prepared = messagesPrepare(messages, refs, isRefConv, tools);
             let finalContent = "";
             try {
                 const parsed = JSON.parse(prepared[0].content);
@@ -195,7 +159,7 @@ async function createCompletion(
 
             const proData = {
                 client_meta: {
-                    local_conversation_id: `local_16${util.generateRandomString({length: 14, charset: "numeric"})}`,
+                    local_conversation_id: `local_16${util.generateRandomString({ length: 14, charset: "numeric" })}`,
                     conversation_id: "0",
                     bot_id: DOUBAO_BOT_ID,
                     last_section_id: "",
@@ -303,10 +267,10 @@ async function createCompletion(
                         enable_commerce_credit: false,
                         event_id: "0"
                     },
-                    evaluate_option: {web_ab_params: ""},
-                    section_id: `26${util.generateRandomString({length: 16, charset: "numeric"})}`,
+                    evaluate_option: { web_ab_params: "" },
+                    section_id: `26${util.generateRandomString({ length: 16, charset: "numeric" })}`,
                     conversation_id: "0",
-                    local_conversation_id: `local_16${util.generateRandomString({length: 14, charset: "numeric"})}`,
+                    local_conversation_id: `local_16${util.generateRandomString({ length: 14, charset: "numeric" })}`,
                     local_message_id: util.uuid()
                 },
                 headers: {
@@ -337,7 +301,7 @@ async function createCompletion(
         const promptTokens = TokenCounter.estimateTokens(cleanPromptText);
         const completionText = answer.choices[0].message.content;
         const completionTokens = TokenCounter.estimateTokens(completionText);
-        
+
         answer.usage = {
             prompt_tokens: promptTokens,
             completion_tokens: completionTokens,
@@ -406,7 +370,7 @@ async function probeCompletion(
             if (response.data && typeof response.data.destroy === "function") {
                 response.data.destroy();
             }
-        } catch {}
+        } catch { }
         throw new APIException(
             EX.API_REQUEST_FAILED,
             `流响应 Content-Type 异常: ${response.headers["content-type"]}`
@@ -444,18 +408,19 @@ async function createCompletionStream(
         logger.info(`收到 ${messages.length} 条消息 (流式)`);
         const context = normalizeAccount(account);
 
-        const refFileUrls = extractRefFileUrls(messages);
+        if (!/[0-9a-zA-Z]{24}/.test(refConvId)) refConvId = "";
+        const isRefConv = !!refConvId;
+
+        const refFileUrls = extractRefFileUrls(messages, isRefConv);
         const refs = refFileUrls.length
             ? await Promise.all(
                 refFileUrls.map((fileUrl) => uploadFile(fileUrl, context))
             )
             : [];
 
-        if (!/[0-9a-zA-Z]{24}/.test(refConvId)) refConvId = "";
-
         let response;
         if (modelId === "doubao-pro") {
-            const prepared = messagesPrepare(messages, refs, !!refConvId, tools);
+            const prepared = messagesPrepare(messages, refs, isRefConv, tools);
             let finalContent = "";
             try {
                 const parsed = JSON.parse(prepared[0].content);
@@ -472,7 +437,7 @@ async function createCompletionStream(
 
             const proData = {
                 client_meta: {
-                    local_conversation_id: `local_16${util.generateRandomString({length: 14, charset: "numeric"})}`,
+                    local_conversation_id: `local_16${util.generateRandomString({ length: 14, charset: "numeric" })}`,
                     conversation_id: "0",
                     bot_id: DOUBAO_BOT_ID,
                     last_section_id: "",
@@ -580,10 +545,10 @@ async function createCompletionStream(
                         enable_commerce_credit: false,
                         event_id: "0"
                     },
-                    evaluate_option: {web_ab_params: ""},
-                    section_id: `26${util.generateRandomString({length: 16, charset: "numeric"})}`,
+                    evaluate_option: { web_ab_params: "" },
+                    section_id: `26${util.generateRandomString({ length: 16, charset: "numeric" })}`,
                     conversation_id: "0",
-                    local_conversation_id: `local_16${util.generateRandomString({length: 14, charset: "numeric"})}`,
+                    local_conversation_id: `local_16${util.generateRandomString({ length: 14, charset: "numeric" })}`,
                     local_message_id: util.uuid()
                 },
                 headers: {
@@ -686,7 +651,7 @@ async function receiveProbeStream(stream: any, modelId?: string): Promise<any> {
                 if (!stream.destroyed && typeof stream.destroy === "function") {
                     stream.destroy();
                 }
-            } catch {}
+            } catch { }
         };
 
         const settle = (fn: (value?: any) => void, value?: any) => {
@@ -767,83 +732,10 @@ async function receiveProbeStream(stream: any, modelId?: string): Promise<any> {
     });
 }
 
-/**
- * 从消息中提取引用的文件/图片 URL
- *
- * @param messages 聊天消息列表
- */
-function extractRefFileUrls(messages: any[]) {
-    const urls: string[] = [];
-    if (!messages.length) return urls;
-
-    const lastMessage = messages[messages.length - 1];
-
-    const normalizeCandidate = (maybe: any): string | null => {
-        if (!maybe || typeof maybe !== "string") return null;
-        if (util.isBASE64Data(maybe)) return maybe;
-        if (util.isBASE64(maybe) && maybe.length > 500) {
-            try {
-                const buf = Buffer.from(maybe, "base64");
-                if (buf && buf.length > 4) {
-                    const png = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
-                    const jpg = buf[0] === 0xff && buf[1] === 0xd8;
-                    const gif = buf.slice(0, 6).toString() === "GIF87a" || buf.slice(0, 6).toString() === "GIF89a";
-                    const webp = buf.slice(0, 4).toString() === "RIFF" && buf.slice(8, 12).toString() === "WEBP";
-                    const mime = png ? "image/png" : jpg ? "image/jpeg" : gif ? "image/gif" : webp ? "image/webp" : "application/octet-stream";
-                    return `data:${mime};base64,${maybe}`;
-                }
-            } catch (_) { /* ignore */
-            }
-        }
-        return util.isURL(maybe) ? maybe : null;
-    };
-
-    if (Array.isArray(lastMessage.content)) {
-        lastMessage.content.forEach((v: any) => {
-            if (typeof v === "string") {
-                const u = normalizeCandidate(v);
-                if (u) urls.push(u);
-                return;
-            }
-            if (!_.isObject(v)) return;
-            const type = v["type"];
-            if (type === "file" && _.isObject(v["file_url"]) && _.isString(v["file_url"]["url"])) {
-                const u = normalizeCandidate(v["file_url"]["url"]);
-                if (u) urls.push(u);
-                return;
-            }
-            if (["image_url", "input_image", "image"].includes(type)) {
-                const raw = _.get(v, ["image_url", "url"]) || v["image_url"];
-                if (_.isString(raw)) {
-                    const u = normalizeCandidate(raw);
-                    if (u) urls.push(u);
-                }
-            }
-        });
-    }
-
+function extractRefFileUrls(messages: any[], isRefConv = false) {
+    const urls = extractRefFileUrlsCore(messages, isRefConv);
     logger.info("找到 " + urls.length + " 个引用文件 URL");
     return urls;
-}
-
-/**
- * 掩码字符串中的 Base64 数据，防止日志过长。支持 data:URI 格式。
- * @param s
- */
-function maskBase64InString(s: string): string {
-    if (!s) return s;
-    try {
-        let t = s;
-        // 处理 data:xxx;base64, 格式的内容掩码
-        t = t.replace(/data:[^;]+;base64,[A-Za-z0-9+/=]+/g, (m) => {
-            return `data:...;base64,[OMITTED,len=${m.length}]`;
-        });
-        // 掩码超长 base64-like 字符串
-        t = t.replace(/[A-Za-z0-9+/=]{500,}/g, (m) => `[[OMITTED_BASE64 len=${m.length}]]`);
-        return t;
-    } catch {
-        return s;
-    }
 }
 
 function truncateForLog(s: string, max = 200): string {
@@ -852,203 +744,8 @@ function truncateForLog(s: string, max = 200): string {
     return s.slice(0, max) + `...[剩余 ${s.length - max} 字符]`;
 }
 
-/**
- * 消息预处理逻辑
- *
- * 豆包的对话 API 需要将消息转换为其特定的格式，包括处理 Base64 图片/文件、
- * 注入工具调用的系统提示词、以及构造符合其接口要求的 JSON 结构。
- *
- * @param messages 原始消息列表 (OpenAI 格式)
- * @param refs 已经上传的文件/图片引用列表
- * @param isRefConv 是否是引用对话
- * @param tools 工具定义列表
- */
 function messagesPrepare(messages: any[], refs: any[], isRefConv = false, tools?: any[]) {
-    // 注入工具定义的系统提示词 (Tool system prompt)
-    if (tools && tools.length > 0) {
-        const toolPrompt = buildToolSystemPrompt(tools);
-        if (toolPrompt) {
-            messages = [{ role: "system", content: toolPrompt }, ...messages];
-            logger.info("[工具调用] 已注入 tools 系统提示词到 system prompt");
-        }
-    }
-
-    // 将 tool 角色消息转换为 user 消息，并提示是工具返回结果
-    messages = messages.map((msg: any) => {
-        if (msg.role === "tool") {
-            return {
-                role: "user",
-                content: `[工具调用返回] 调用了函数 "${msg.name || "未知"}" 的结果如下:\n${msg.content}`,
-            };
-        }
-        return msg;
-    });
-
-    let content;
-    if (isRefConv || messages.length < 2) {
-        content = messages.reduce((content, message) => {
-            if (_.isArray(message.content)) {
-                return message.content.reduce((_content, v) => {
-                    if (!_.isObject(v) || v["type"] != "text") return _content;
-                    return _content + (v["text"] || "") + "\n";
-                }, content);
-            }
-            return content + `${message.content}\n`;
-        }, "");
-        logger.info("\n构建的 Prompt 内容:\n" + maskBase64InString(content));
-    } else {
-        let latestMessage = messages[messages.length - 1];
-        let hasFileOrImage =
-            Array.isArray(latestMessage.content) &&
-            latestMessage.content.some(
-                (v) =>
-                    typeof v === "object" && ["file", "image_url"].includes(v["type"])
-            );
-        if (hasFileOrImage) {
-            let newFileMessage = {
-                content: "已自动检测并上传对话中的文件/图片，请结合附件内容进行回答。",
-                role: "system",
-            };
-            messages.splice(messages.length - 1, 0, newFileMessage);
-            logger.info("已注入文件/图片引导 system prompt");
-        } else {
-            // 如果需要注入纯文本引导提示词，可以在这里处理
-            // let newTextMessage = {
-            //   content: "[系统提示词] 自动处理上传附件相关的引导内容",
-            //   role: "system",
-            // };
-            // messages.splice(messages.length - 1, 0, newTextMessage);
-            // logger.info("已自动注入文件/图片引导 system prompt");
-        }
-        const cleanTextContent = (text: string): string => {
-            if (!text) return "";
-            let t = text;
-            t = t.replace(/data:[^;]+;base64,[A-Za-z0-9+/=]+/g, "");
-            t = t.replace(/[A-Za-z0-9+/=]{500,}/g, "");
-            t = t
-                .split(/\r?\n/)
-                .filter((line) => {
-                    const trimmed = (line || "").trim();
-                    if (trimmed.length > 300 && util.isBASE64(trimmed)) return false;
-                    return true;
-                })
-                .join("\n");
-            return t;
-        };
-
-        content = (
-            messages.reduce((content, message) => {
-                const role = message.role
-                    .replace("system", "<|im_start|>system")
-                    .replace("assistant", "<|im_start|>assistant")
-                    .replace("user", "<|im_start|>user");
-                if (_.isArray(message.content)) {
-                    return message.content.reduce((_content, v) => {
-                        if (!_.isObject(v) || v["type"] != "text") return _content;
-                        const textPart = cleanTextContent(v["text"] || "");
-                        return _content + (`${role}\n` + textPart) + "\n";
-                    }, content);
-                }
-                const textPart = cleanTextContent(message.content || "");
-                return (content += `${role}\n${textPart}\n`) + '<|im_end|>\n';
-            }, "")
-        )
-            .replace(/\!\[.+\]\(.+\)/g, "")
-            .replace(/\/mnt\/data\/.+/g, "");
-        logger.info("\n最终 Prompt 预览:\n" + (content.length > 2000 ? content.slice(0, 2000) + `...[+${content.length - 2000} 字符]` : content));
-    }
-
-    const safeRefs = Array.isArray(refs) ? refs.filter(Boolean) : [];
-    const fileRefs = safeRefs.filter((ref: any) => !(ref && (ref.width || ref.height)));
-    const rawImageRefs = safeRefs.filter((ref: any) => ref && (ref.width || ref.height));
-    const imageRefs = rawImageRefs.filter((ref: any) => {
-        const key = ref?.file_url?.url || "";
-        return typeof key === "string" && /^tos-cn-i-/.test(key);
-    });
-    if (rawImageRefs.length !== imageRefs.length) {
-        logger.warn(`[附件管理] 跳过了 ${rawImageRefs.length - imageRefs.length} 张不支持的图片引用`);
-    }
-    const attachments = imageRefs.map((ref: any) => ({
-        type: "vlm_image",
-        identifier: util.uuid(),
-        name: ref.name || (ref.file_url?.url?.split("/").pop() || `image.${ref.ext || "png"}`),
-        key: ref.file_url?.url,
-        file_review_state: 3,
-        file_parse_state: 3,
-        option: {width: ref.width || 1, height: ref.height || 1},
-    }));
-
-    logger.info(`[附件管理] 数量=${attachments.length}`);
-
-
-    const lastMsg = messages[messages.length - 1] || {};
-    let lastText = "";
-    if (Array.isArray(lastMsg.content)) {
-        lastText = lastMsg.content
-            .filter((v: any) => v && v.type === "text")
-            .map((v: any) => v.text || "")
-            .join("\n");
-    } else if (typeof lastMsg.content === "string") {
-        lastText = lastMsg.content;
-    }
-
-    const cleanBase64 = (text: string): string => {
-        if (!text) return "";
-        let t = text;
-
-        const dataUriPattern = /data:[^;]+;base64,/g;
-        let match;
-        while ((match = dataUriPattern.exec(t)) !== null) {
-            const start = match.index;
-            const prefix = match[0];
-            let end = start + prefix.length;
-            while (end < t.length && /[A-Za-z0-9+/=]/.test(t[end])) {
-                end++;
-            }
-            t = t.slice(0, start) + t.slice(end);
-            dataUriPattern.lastIndex = start; // 重新搜索，避免漏掉连续的 DataURI
-        }
-
-        const lines = t.split(/\r?\n/);
-        const cleanedLines = lines.filter((line) => {
-            const trimmed = line.trim();
-            if (trimmed.length > 200) {
-                const base64Chars = (trimmed.match(/[A-Za-z0-9+/=]/g) || []).length;
-                if (base64Chars > trimmed.length * 0.9) {
-                    return false;
-                }
-            }
-            return true;
-        });
-
-        return cleanedLines.join("\n").trim();
-    };
-
-    const hasImages = attachments.length > 0;
-
-    const cleanedLastText = cleanBase64(lastText);
-    let finalContent: string;
-    if (hasImages) {
-        finalContent = cleanedLastText;
-        logger.info(`[内容处理] 检测到图片，清理 Base64 后的文本长度为: len=${finalContent.length}`);
-    } else {
-        finalContent = cleanBase64(content);
-        const contentPreview = finalContent.length > 500 ? finalContent.slice(0, 500) + "..." : finalContent;
-        logger.info(`[最终内容] 长度=${finalContent.length}, 预览: ${contentPreview}`);
-    }
-
-    logger.info(`处理完成: 文件数=${fileRefs.length}, 图片数=${imageRefs.length}`);
-
-    const result = [
-        {
-            content: JSON.stringify({text: finalContent}),
-            content_type: 2001,
-            attachments,
-            references: [],
-        },
-    ];
-    logger.info("[messagesPrepare] 构建的消息结构 (已掩码 Base64): " + JSON.stringify(result).substring(0, 500));
-    return result;
+    return messagesPrepareCore(messages, refs, isRefConv, tools, { logger });
 }
 
 /**
@@ -1068,7 +765,7 @@ async function receiveStream(stream: any, modelId?: string): Promise<any> {
             choices: [
                 {
                     index: 0,
-                    message: {role: "assistant", content: ""},
+                    message: { role: "assistant", content: "" },
                     finish_reason: "stop",
                 },
             ],
@@ -1122,7 +819,7 @@ async function receiveStream(stream: any, modelId?: string): Promise<any> {
                 const rawResult = _.attempt(() => JSON.parse(event.data));
                 if (_.isError(rawResult))
                     throw new Error(`流响应无效: ${event.data}`);
-                
+
                 if (rawResult.code)
                     throw new APIException(EX.API_REQUEST_FAILED, `[豆包请求失败]: ${rawResult.code}-${rawResult.message}`);
                 if (rawResult.event_type == 2003) {
@@ -1184,7 +881,7 @@ async function receiveStream(stream: any, modelId?: string): Promise<any> {
                             const ori = img?.image_ori?.url;
                             if (key && !emittedImageKeys.has(key)) {
                                 emittedImageKeys.add(key);
-                                images.push({key, preview, ori, thumb: img?.image_thumb?.url});
+                                images.push({ key, preview, ori, thumb: img?.image_thumb?.url });
                             }
                         });
                     }
@@ -1248,21 +945,21 @@ function createTransStream(
     const isBuffering = hasTools;
 
     !transStream.closed &&
-    transStream.write(
-        `data: ${JSON.stringify({
-            id: convId,
-            model: MODEL_NAME,
-            object: "chat.completion.chunk",
-            choices: [
-                {
-                    index: 0,
-                    delta: {role: "assistant", content: ""},
-                    finish_reason: null,
-                },
-            ],
-            created,
-        })}\n\n`
-    );
+        transStream.write(
+            `data: ${JSON.stringify({
+                id: convId,
+                model: MODEL_NAME,
+                object: "chat.completion.chunk",
+                choices: [
+                    {
+                        index: 0,
+                        delta: { role: "assistant", content: "" },
+                        finish_reason: null,
+                    },
+                ],
+                created,
+            })}\n\n`
+        );
 
     let hasFlushed = false;
     const isStreamWritable = (stream: any) => {
@@ -1290,7 +987,7 @@ function createTransStream(
                         object: "chat.completion.chunk",
                         choices: [{
                             index: 0,
-                            delta: {role: "assistant", content: toolResult.textContent},
+                            delta: { role: "assistant", content: toolResult.textContent },
                             finish_reason: null,
                         }],
                         created,
@@ -1314,7 +1011,7 @@ function createTransStream(
                         created,
                     })}\n\n`);
                 }
-                
+
                 // 记录并统计 Token 使用量 (usage)
                 const promptTokens = TokenCounter.estimateTokens(promptText);
                 const completionTokens = TokenCounter.estimateTokens(finalCompletionText);
@@ -1354,7 +1051,7 @@ function createTransStream(
                         object: "chat.completion.chunk",
                         choices: [{
                             index: 0,
-                            delta: {role: "assistant", content: toolBuffer},
+                            delta: { role: "assistant", content: toolBuffer },
                             finish_reason: null,
                         }],
                         created,
@@ -1362,7 +1059,7 @@ function createTransStream(
                 }
             }
         }
-        
+
         // 记录 Token 使用量
         const promptTokens = TokenCounter.estimateTokens(promptText);
         const completionTokens = TokenCounter.estimateTokens(finalCompletionText);
@@ -1379,7 +1076,7 @@ function createTransStream(
                 object: "chat.completion.chunk",
                 choices: [{
                     index: 0,
-                    delta: {role: "assistant", content: ""},
+                    delta: { role: "assistant", content: "" },
                     finish_reason: "stop",
                 }],
                 usage: {
@@ -1396,7 +1093,7 @@ function createTransStream(
     const parser = createParser((event) => {
         try {
             if (event.type !== "event") return;
-            
+
             logger.info(`[SSE Debug] Type: ${event.type}, Event: ${event.event}, Data length: ${event.data.length}`);
 
             // --- 适配 doubao-pro 新版 SSE 格式 ---
@@ -1499,7 +1196,7 @@ function createTransStream(
                         choices: [
                             {
                                 index: 0,
-                                delta: {role: "assistant", content: notice},
+                                delta: { role: "assistant", content: notice },
                                 finish_reason: null,
                             },
                         ],
@@ -1523,7 +1220,7 @@ function createTransStream(
                             choices: [
                                 {
                                     index: 0,
-                                    delta: {role: "assistant", content: md},
+                                    delta: { role: "assistant", content: md },
                                     finish_reason: null,
                                 },
                             ],
@@ -1556,7 +1253,7 @@ function createTransStream(
                         choices: [
                             {
                                 index: 0,
-                                delta: {role: "assistant", content: text},
+                                delta: { role: "assistant", content: text },
                                 finish_reason: null,
                             },
                         ],
@@ -1590,6 +1287,8 @@ function createTransStream(
     );
     return transStream;
 }
+
+export { extractRefFileUrls, messagesPrepare };
 
 export default {
     createCompletion,

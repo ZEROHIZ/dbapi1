@@ -2239,3 +2239,25 @@ if errorlevel 1 goto :fail
 - [src/doubao/sse.ts](file:///d:/daima/doubao-free-api-master/src/doubao/sse.ts) & [tests/unit/sse.test.ts](file:///d:/daima/doubao-free-api-master/tests/unit/sse.test.ts)：无 `errMsg` 时不再硬编码 `"触发频率限制或人机验证"`，改为透出 `${eventName}(code=${errCode}) raw=<截断JSON>`，并补充单元测试覆盖。
 - [src/api/controllers/images.ts](file:///d:/daima/doubao-free-api-master/src/api/controllers/images.ts)：`receiveStream()` 与 `createTransStream()` 的 `catch (err)` 立即置结束标志并调用 `stream.destroy()` 停止继续读取。
 - [browser-extension/doubao-bridge/background.js](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/background.js)、[manifest.json](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/manifest.json)（升至 `1.0.6`）& [src/doubao/extension-bridge.ts](file:///d:/daima/doubao-free-api-master/src/doubao/extension-bridge.ts)：新增上报、记录并打印 `extVersion`。
+
+---
+
+## Bug #78: 带图对话丢弃 system 提示词且多轮重试丢失前序消息图片附件（导致 Midscene 自检失败）
+
+**日期**：2026-12-30
+
+### 问题描述
+Midscene（`@midscene/computer`）调用 `POST /v1/chat/completions` 进行桌面视觉自检时报错：`AI response error: 缺少桌面截图内容，无法识别可见窗口与任务栏状态`。日志显示：
+1. 第 1 次请求成功上传截图（`图片数=1`），但豆包未按 `<seed:tool_call>` XML 格式回复，Midscene 报错 `Missing required Seed extract_data tool call`；
+2. 第 2 次重试请求末尾追加了纯文本纠错消息，结果上传 `图片数=0`，豆包按 XML 回复“缺少桌面截图内容”。
+
+### 根本原因
+1. `src/api/controllers/chat.ts` 的 `messagesPrepare()` 存在错误分支 `if (hasImages) { finalContent = cleanedLastText; }`，只要包含图片就丢弃了完整拼接的 `content`（含 `system` 中的 `<seed:tool_call>` 指令与历史上下文）。
+2. `extractRefFileUrls()` 仅扫描 `messages[messages.length - 1]`，导致无状态 OpenAI 请求在末尾追加纯文本纠错/追问消息时漏掉前序消息中的图片附件。
+
+### 修复方案
+- [src/doubao/chat-prepare.ts](file:///d:/daima/doubao-free-api-master/src/doubao/chat-prepare.ts)（新增零依赖纯函数模块，对齐 `src/doubao/sse.ts` / `risk-control.ts` 架构便于 `node --test` 直接导入）：
+  - `extractRefFileUrls(messages, isRefConv)` 在 `isRefConv === false`（无状态请求）时顺序遍历全部 `messages` 并用 `Set` 去重保序返回；仅在 `isRefConv === true` 时只扫描最后一条消息。
+  - `messagesPrepare()` 改为 `refs.length > 0` 或任意消息含附件即注入附件引导 system 提示，并移除 `if (hasImages) { finalContent = cleanedLastText; }` 分支，统一保留完整 `stripBase64Noise(content)`。
+- [src/api/controllers/chat.ts](file:///d:/daima/doubao-free-api-master/src/api/controllers/chat.ts)：复用 `@/doubao/chat-prepare.ts` 中的 `extractRefFileUrls`、`messagesPrepare`、`maskBase64InString`、`TOOL_CALL_START`/`TOOL_CALL_END`，并同步更新 `createCompletion()` 与 `createCompletionStream()` 调用点。
+- [tests/unit/chat-prepare.test.ts](file:///d:/daima/doubao-free-api-master/tests/unit/chat-prepare.test.ts)：新增 4 个单元测试覆盖单轮带图保留 `<seed:tool_call>`、多轮重试提取前序图片、`isRefConv=true` 边界与重复 URL 去重。
