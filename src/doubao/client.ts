@@ -1,6 +1,6 @@
 /**
  * @file client.ts
- * @description 豆包上游 HTTP 公共客户端，统一管理请求指纹、协议层干净 sessionid-only 请求、三档请求模式（protocol / browser / auto）、forceBrowserMode 路由、主动会话预热（warmupDoubaoSession，支持 /alice/user/config/pull）及异常自动切换浏览器/扩展上下文重试。
+ * @description 豆包上游 HTTP 公共客户端，统一管理请求指纹、协议层干净 sessionid-only 请求、三档请求模式（protocol / browser / auto）、forceBrowserMode 路由、主动会话预热（warmupDoubaoSession，支持 /alice/user/config/pull）、删除会话优先复用活跃浏览器/扩展连接及异常自动切换浏览器/扩展上下文重试。
  */
 
 import crypto from "crypto";
@@ -659,7 +659,7 @@ export async function removeConversation(convId: string, context: AccountContext
     try {
         const mode = normalizeDoubaoRequestMode(AccountManager.getSettings().doubaoRequestMode);
         const sessionKey = context.accountId || context.token;
-        const useBrowser = mode === "browser" || (mode === "auto" && doubaoBrowserService.hasActiveSession(sessionKey));
+        const useBrowser = mode === "browser" || (mode === "auto" && doubaoBrowserService.hasActiveSession(sessionKey, context.token));
 
         if (useBrowser) {
             await doubaoRequest(

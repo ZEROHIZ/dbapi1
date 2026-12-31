@@ -1,6 +1,6 @@
 /**
  * @file page-bridge.js
- * @description 注入到 https://www.doubao.com MAIN world 的桥接脚本，在真实浏览器页面环境中执行原生 window.fetch()（自动携带 Cookie / bdms 签名 / x-tt-passport-csrf-token）并流式回传响应分片，上报页面加载与可见输入框就绪状态，支持 config/pull 显式预热同步与首次预热间隔缓冲，同时提供一键生图自测能力。
+ * @description 注入到 https://www.doubao.com MAIN world 的桥接脚本，在真实浏览器页面环境中执行原生 window.fetch()（自动携带 Cookie / bdms 签名 / x-tt-passport-csrf-token）并流式回传响应分片，统一复用 findVisibleInputBox() 上报可见输入框就绪状态并触发页面交互预热，支持 config/pull 显式预热同步与首次预热间隔缓冲，同时提供一键生图自测能力。
  */
 
 (() => {
@@ -22,9 +22,7 @@
 
     function simulatePageInteraction() {
         try {
-            const target =
-                document.querySelector('textarea, [contenteditable="true"], [role="textbox"]') ||
-                document.body;
+            const target = findVisibleInputBox() || document.body;
             if (!target) return;
             const rect = target.getBoundingClientRect ? target.getBoundingClientRect() : { left: 400, top: 400, width: 100, height: 40 };
             const x = Math.round(rect.left + Math.max(10, (rect.width || 60) / 2));
@@ -135,7 +133,7 @@
         return m && m[1] ? decodeURIComponent(m[1]) : "";
     }
 
-    function hasVisibleInputBox() {
+    function findVisibleInputBox() {
         try {
             const nodes = document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]');
             for (const el of nodes) {
@@ -143,12 +141,16 @@
                 if (!rect || rect.width <= 0 || rect.height <= 0) continue;
                 const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
                 if (style && (style.display === "none" || style.visibility === "hidden")) continue;
-                return true;
+                return el;
             }
         } catch {
             // ignore
         }
-        return false;
+        return null;
+    }
+
+    function hasVisibleInputBox() {
+        return Boolean(findVisibleInputBox());
     }
 
     function readPageEnv() {

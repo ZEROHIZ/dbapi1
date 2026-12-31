@@ -1,6 +1,6 @@
 /**
  * @file browser-profile-manager.ts
- * @description 浏览器登录档案管理器，负责拉起 fingerprint-chromium、采集并持久化完整认证与风控 Cookie/LocalStorage/指纹、以及探活同步。
+ * @description 浏览器登录档案管理器，负责拉起 fingerprint-chromium、同步 doubao-bridge 扩展运行配置并按扩展哈希自动清理过期 MV3 Service Worker 缓存、采集并持久化完整认证与风控 Cookie/LocalStorage/指纹、以及探活同步。
  */
 
 import crypto from "crypto";
@@ -115,6 +115,71 @@ class BrowserProfileManager {
     return extDir;
   }
 
+  public async refreshBridgeServiceWorkerCacheIfNeeded(
+    userDataDir: string,
+    extDir?: string
+  ): Promise<boolean> {
+    const targetExtDir = extDir || this.getBridgeExtensionDir();
+    const manifestPath = path.join(targetExtDir, "manifest.json");
+    const backgroundPath = path.join(targetExtDir, "background.js");
+    if (!(await fs.pathExists(manifestPath)) || !(await fs.pathExists(backgroundPath))) {
+      return false;
+    }
+
+    const [manifestBuf, backgroundBuf] = await Promise.all([
+      fs.readFile(manifestPath),
+      fs.readFile(backgroundPath),
+    ]);
+    const currentHash = crypto
+      .createHash("sha256")
+      .update(manifestBuf)
+      .update("\0")
+      .update(backgroundBuf)
+      .digest("hex")
+      .slice(0, 16);
+
+    const markerPath = path.join(userDataDir, ".doubao-bridge-sw-hash");
+    try {
+      if (await fs.pathExists(markerPath)) {
+        const storedHash = (await fs.readFile(markerPath, "utf8")).trim();
+        if (storedHash === currentHash) {
+          return false;
+        }
+      }
+    } catch {
+      // ignore marker read errors and proceed to refresh
+    }
+
+    const swDir = path.join(userDataDir, "Default", "Service Worker");
+    let removed = false;
+    if (await fs.pathExists(swDir)) {
+      try {
+        await fs.remove(swDir);
+        removed = true;
+      } catch (err: any) {
+        logger.warn(
+          `[BrowserProfileManager] 清理过期 Service Worker 缓存失败（可能仍有浏览器进程占用），跳过更新标记以便下次重试: ${err?.message || err}`
+        );
+        return false;
+      }
+    }
+
+    try {
+      await fs.ensureDir(userDataDir);
+      await fs.writeFile(markerPath, `${currentHash}\n`, "utf8");
+    } catch (err: any) {
+      logger.warn(`[BrowserProfileManager] 写入 Service Worker 哈希标记失败: ${err?.message || err}`);
+    }
+
+    if (removed) {
+      logger.info(
+        `[BrowserProfileManager] 检测到 doubao-bridge 扩展已更新，已清理过期 Service Worker 缓存 (hash=${currentHash}, dir=${swDir})`
+      );
+      return true;
+    }
+    return false;
+  }
+
   public async openProfile(account: Account, settings: Settings) {
     this.assertBrowserProfileSupported();
     const browserPath = this.resolveExecutablePath(
@@ -124,6 +189,9 @@ class BrowserProfileManager {
     await fs.ensureDir(userDataDir);
 
     const extDir = await this.syncBridgeRuntimeConfig();
+    if (extDir) {
+      await this.refreshBridgeServiceWorkerCacheIfNeeded(userDataDir, extDir);
+    }
     const targetUrl = (account.targetUrl || "").trim() || DEFAULT_TARGET_URL;
     const args = [
       ...this.buildBrowserArgs(account, userDataDir),

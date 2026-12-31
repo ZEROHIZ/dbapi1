@@ -1,6 +1,6 @@
 /**
  * @file browser-service.ts
- * @description 豆包浏览器请求服务：优先级 0 复用已在线的 Chrome 扩展 doubao-bridge（等待页面与输入框就绪稳定，等待期间掉线则立即中止并回退优先级 1 重拉）；优先级 1 针对绑定持久化档案且非 headless 模式，按【打开浏览器】同款干净 spawn(chrome.exe) + --load-extension 按需拉起（零 Playwright、零 CDP、空闲自动结束进程）；支持异步等待进程彻底退出后再清理扩展连接以避免幽灵重连与 SingletonLock 撞锁，并防止空闲清理并发重入；仅纯 sessionid 无绑定档案或 headless 模式才回退原有 Playwright 路径。
+ * @description 豆包浏览器请求服务：优先级 0 复用已在线的 Chrome 扩展 doubao-bridge（等待页面与输入框就绪稳定，等待期间掉线则立即中止并回退优先级 1 重拉）；优先级 1 针对绑定持久化档案且非 headless 模式，启动前按扩展哈希自动清理过期 MV3 Service Worker 缓存，按【打开浏览器】同款干净 spawn(chrome.exe) + --load-extension 按需拉起（零 Playwright、零 CDP、空闲自动结束进程）；支持异步等待进程彻底退出后再清理扩展连接以避免幽灵重连与 SingletonLock 撞锁，并防止空闲清理并发重入；hasActiveSession 同时覆盖扩展进程与在线连接；仅纯 sessionid 无绑定档案或 headless 模式才回退原有 Playwright 路径。
  */
 
 import { spawn, execFile, ChildProcess } from "child_process";
@@ -379,6 +379,7 @@ class DoubaoBrowserService {
             if (!extDir) {
                 throw new Error("未找到 doubao-bridge 扩展目录");
             }
+            await BrowserProfileManager.refreshBridgeServiceWorkerCacheIfNeeded(userDataDir, extDir);
             const configuredPath =
                 context.browserExecutablePath || AccountManager.getSettings().browserExecutablePath || "";
             const executablePath = BrowserProfileManager.resolveExecutablePath(configuredPath);
@@ -1456,7 +1457,16 @@ class DoubaoBrowserService {
         };
     }
 
-    public hasActiveSession(key?: string): boolean {
+    public hasActiveSession(key?: string, token?: string): boolean {
+        if (key) {
+            const managed = this.managedExtProcesses.get(key);
+            if (managed && !managed.exited) {
+                return true;
+            }
+        }
+        if (token && doubaoExtensionBridge.hasConnectedClient(token)) {
+            return true;
+        }
         if (!key) return false;
         const session = this.sessions.get(key);
         if (!session) return false;

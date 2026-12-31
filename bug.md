@@ -2261,3 +2261,25 @@ Midscene（`@midscene/computer`）调用 `POST /v1/chat/completions` 进行桌�
   - `messagesPrepare()` 改为 `refs.length > 0` 或任意消息含附件即注入附件引导 system 提示，并移除 `if (hasImages) { finalContent = cleanedLastText; }` 分支，统一保留完整 `stripBase64Noise(content)`。
 - [src/api/controllers/chat.ts](file:///d:/daima/doubao-free-api-master/src/api/controllers/chat.ts)：复用 `@/doubao/chat-prepare.ts` 中的 `extractRefFileUrls`、`messagesPrepare`、`maskBase64InString`、`TOOL_CALL_START`/`TOOL_CALL_END`，并同步更新 `createCompletion()` 与 `createCompletionStream()` 调用点。
 - [tests/unit/chat-prepare.test.ts](file:///d:/daima/doubao-free-api-master/tests/unit/chat-prepare.test.ts)：新增 4 个单元测试覆盖单轮带图保留 `<seed:tool_call>`、多轮重试提取前序图片、`isRefConv=true` 边界与重复 URL 去重。
+
+---
+
+## Bug #79: Chromium 144 `--load-extension` 缓存旧版 MV3 Service Worker 导致 `ext=unknown` 与 `4s` 抢跑、删会话漏判扩展连接及预热点击选中隐藏节点
+
+**日期**：2027-01-01
+
+### 问题描述
+1. 尽管磁盘上与 `chrome://extensions` 卡片均显示 `Doubao API Bridge 1.0.6`，生产日志 `1.txt` 中所有扩展连接仍持续打印 `ext=unknown | pageLoaded=false | hasInputBox=false | readyAgeMs=0`，导致后端无法等待页面与输入框渲染稳定，全部退化为连接后 `4.0s ~ 4.3s` 抢跑发请求（并发冷启动阶段 12/16 命中 `710022004`）。
+2. `auto` 模式下扩展请求成功出图后，后续 `removeConversation()` 仍打印 `Mode=auto(skipBrowser)` 并走协议层发送 `/samantha/thread/delete`。
+3. `page-bridge.js` 的 `simulatePageInteraction()` 使用 `document.querySelector(...)` 取首个匹配节点，可能选中不可见或零尺寸元素。
+
+### 根本原因
+1. 对本地 `profile-u8cyyaa4s8` 副本实测复现：Chromium 144 通过 `--load-extension` 加载已安装过旧版的档案时，不会自动刷新 `<userDataDir>\Default\Service Worker\ScriptCache` 中的旧版 `background.js`（虽然 `chrome://extensions` 从磁盘 `manifest.json` 显示新版本号），删除 `Default\Service Worker` 目录后重启即可立即加载新版。
+2. `DoubaoBrowserService.hasActiveSession()` 仅检查旧 Playwright `this.sessions`，未纳入 `managedExtProcesses` 与 `doubaoExtensionBridge.hasConnectedClient(token)`。
+3. `simulatePageInteraction()` 未复用 `hasVisibleInputBox()` 中的可见性过滤逻辑。
+
+### 修复方案
+- [src/lib/browser-profile-manager.ts](file:///d:/daima/doubao-free-api-master/src/lib/browser-profile-manager.ts)：新增 `refreshBridgeServiceWorkerCacheIfNeeded(userDataDir, extDir)`，计算 `manifest.json` + `background.js` 的 SHA-256 前 16 位并与 `<userDataDir>\.doubao-bridge-sw-hash` 比对；不一致时先清理 `Default\Service Worker`（若文件被运行中浏览器占用则仅记录 warning 且不更新标记，以便下次冷启动重试）再写入新哈希；在 `openProfile()` 启动前调用。
+- [src/doubao/browser-service.ts](file:///d:/daima/doubao-free-api-master/src/doubao/browser-service.ts)：在 `ensureCleanExtensionProcess()` 的 `spawn()` 之前调用 `refreshBridgeServiceWorkerCacheIfNeeded()`；扩展 `hasActiveSession(key, token)` 同时检测存活的 `managedExtProcesses` 与在线扩展连接。
+- [src/doubao/client.ts](file:///d:/daima/doubao-free-api-master/src/doubao/client.ts)：`removeConversation()` 改为调用 `doubaoBrowserService.hasActiveSession(sessionKey, context.token)`。
+- [browser-extension/doubao-bridge/page-bridge.js](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/page-bridge.js) & [manifest.json](file:///d:/daima/doubao-free-api-master/browser-extension/doubao-bridge/manifest.json)（升至 `1.0.7`）：提取 `findVisibleInputBox()`，统一供 `hasVisibleInputBox()` 与 `simulatePageInteraction()` 使用。
